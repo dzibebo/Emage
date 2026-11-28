@@ -311,14 +311,14 @@ class PlayerSendQueueTest {
         assertEquals(List.of(9), transport.plain);
         assertTrue(transport.bundles.isEmpty());
 
+        List<DeltaFrame> parts = List.of(part(1, 4_000), part(2, 4_000), part(3, 4_000));
+        assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
         PlayerSendQueue.bundlesEnabled = false;
         try {
-            List<DeltaFrame> parts = List.of(part(1, 4_000), part(2, 4_000), part(3, 4_000));
-            assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
             BundlingTransport plain = new BundlingTransport();
             drain(queue, plain);
             assertEquals(List.of(1, 2, 3), plain.plain);
-            assertTrue(plain.bundles.isEmpty(), "with bundling switched off nothing may be bundled");
+            assertTrue(plain.bundles.isEmpty(), "switching off also affects packets already waiting in the queue");
         } finally {
             PlayerSendQueue.bundlesEnabled = true;
         }

@@ -61,6 +61,7 @@ final class PlayerSendQueue {
 
     @SuppressWarnings("unchecked")
     private final Queue<DeltaFrame>[] tiers = new Queue[TIERS];
+    private final int[] unpackedBundle = new int[TIERS];
     private final AtomicInteger size = new AtomicInteger();
     private final AtomicLongArray tierBytes = new AtomicLongArray(TIERS);
     private volatile boolean closed;
@@ -180,7 +181,7 @@ final class PlayerSendQueue {
         return true;
     }
 
-    /** The biggest group of packets written to the connection at once: what the connection takes in about 30 ms at its current speed. */
+    /** The biggest group of packets written to the connection at once, based on its current rate. */
     int bundleLimitBytes() {
         if (!bundlesEnabled) return 0;
         // the speed the connection really takes (not the optimistic estimate of the start): a bundle is written at once, so on a
@@ -506,7 +507,8 @@ final class PlayerSendQueue {
 
                 DeltaFrame head = queue.peek();
                 if (head == null) break;
-                if (head.bundle() != 0) {
+                boolean writeAsBundle = head.bundle() != 0 && head.bundle() != unpackedBundle[t];
+                if (writeAsBundle) {
                     // a bundle is written all at once, so it waits until the budget covers it (instead of going into debt and
                     // making a bigger burst than the sender ever makes): the connection sees the same bursts as without bundles
                     long wanted = 0;
@@ -517,12 +519,17 @@ final class PlayerSendQueue {
                         if (memberBuf != null && memberBuf.refCnt() > 0) wanted += memberBuf.readableBytes() + 16;
                         members++;
                     }
-                    if (members >= 2 && tokens < Math.min(wanted, burstCap * 0.9)) {
+                    int bundleLimit = bundleLimitBytes();
+                    if (bundleLimit == 0 || wanted - 16L * members > bundleLimit) {
+                        // The rate or setting can change while a frame waits in the queue.
+                        unpackedBundle[t] = head.bundle();
+                        writeAsBundle = false;
+                    } else if (members >= 2 && tokens < Math.min(wanted, burstCap * 0.9)) {
                         lastLimitedNanos = now;
                         break outer;
                     }
                     long inFlight = pending + sentBytes;
-                    if (members >= 2 && inFlight + wanted > cap && inFlight > cap * 0.2) {
+                    if (writeAsBundle && members >= 2 && inFlight + wanted > cap && inFlight > cap * 0.2) {
                         break outer;
                     }
                 }
@@ -530,7 +537,7 @@ final class PlayerSendQueue {
                 DeltaFrame source = queue.poll();
                 if (source == null) break;
 
-                if (source.bundle() != 0) {
+                if (writeAsBundle) {
                     java.util.List<DeltaFrame> group = null;
                     DeltaFrame next;
                     while ((next = queue.peek()) != null && next.bundle() == source.bundle()) {
