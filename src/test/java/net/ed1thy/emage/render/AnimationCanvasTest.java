@@ -64,7 +64,6 @@ class AnimationCanvasTest {
         }
     }
 
-    /** A frame the way the stored GIF frames look: a bounding box around a few scattered blobs, the rest of the box unchanged. */
     private static void sparseFrame(AnimationCanvas canvas, int map, int mapId, Random random, int blobs) {
         int w = 40 + random.nextInt(89);
         int h = 40 + random.nextInt(89);

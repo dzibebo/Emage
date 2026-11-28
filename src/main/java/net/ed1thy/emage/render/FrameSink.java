@@ -9,10 +9,6 @@ public interface FrameSink {
 
     boolean enqueueUpdate(@NotNull UUID uuid, @NotNull MapFrameUpdate update, int tier);
 
-    /**
-     * Queues the packets of one GIF frame so that they reach the client together. The sink takes its own reference of every
-     * buffer, the caller still frees its own.
-     */
     default boolean enqueueBundle(@NotNull UUID uuid, @NotNull java.util.List<net.ed1thy.emage.model.DeltaFrame> parts, int tier) {
         boolean all = true;
         for (net.ed1thy.emage.model.DeltaFrame part : parts) {
@@ -21,7 +17,6 @@ public interface FrameSink {
         return all;
     }
 
-    /** The most bytes of one GIF frame that are written to this player's connection at once as a bundle, 0 when bundling is off for it. */
     default long bundleLimitBytes(@NotNull UUID uuid) {
         return 0;
     }

@@ -13,7 +13,6 @@ final class AnimationCanvas {
     private static final java.lang.invoke.VarHandle LONGS =
             java.lang.invoke.MethodHandles.byteArrayViewVarHandle(long[].class, java.nio.ByteOrder.LITTLE_ENDIAN);
 
-    /** What a viewer still lacks of one map: a few rectangles and what the single bounding box would have cost. */
     record Diff(int[][] rects, long boxBytes) {}
 
     private final int count;
@@ -53,14 +52,12 @@ final class AnimationCanvas {
         return value;
     }
 
-    /** Pixels that really changed (the bounding boxes counted by {@link #takeChangedBytes()} also hold unchanged ones). */
     long takeChangedPixels() {
         long value = changedPixels;
         changedPixels = 0;
         return value;
     }
 
-    /** Pixels of a map that are transparent (map colors 0-3 draw nothing): the picture shows the frame behind it there. */
     int transparentPixels(int index) {
         byte[] data = pixels[index];
         int n = 0;
@@ -126,7 +123,6 @@ final class AnimationCanvas {
         return true;
     }
 
-    /** Marks the 8x8 cells that hold a changed pixel of one row (target and row still differ at {@code first} and {@code last}). */
     private void markChanged(byte[] target, byte[] row, int base, int x, int first, int last, int cellRow, long[] cells) {
         int absFirst = x + first;
         int absLast = x + last;
@@ -172,10 +168,6 @@ final class AnimationCanvas {
         return scan(index, viewerSeq, null);
     }
 
-    /**
-     * What a viewer who last saw sequence {@code viewerSeq} still lacks of this map, as a few rectangles (all of it when it
-     * never got the map or fell too far behind), or {@code null} when nothing changed.
-     */
     Diff diffRects(int index, int viewerSeq) {
         long[] mask = maskScratch;
         java.util.Arrays.fill(mask, 0L);

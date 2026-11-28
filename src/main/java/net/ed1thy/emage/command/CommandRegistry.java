@@ -760,10 +760,6 @@ public class CommandRegistry {
         }
     }
 
-    /**
-     * Experiment for a future "show a whole GIF frame at once" mode: sends a red/white pattern into a spare map id and then
-     * switches the item frame the admin looks at to that map for three seconds, with the given method.
-     */
     private void runFlipTest(Player player, String method, int metadataIndex) {
         net.kyori.adventure.text.Component prefix = net.kyori.adventure.text.Component.text("Emage fliptest: ");
         Entity target = player.getTargetEntity(8);

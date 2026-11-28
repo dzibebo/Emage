@@ -750,8 +750,6 @@ class FullChainSimulationTest {
                     gifCount, maps, gifCount * maps, deltaSize, s[3] / 1e6, maxRate / 1048576.0,
                     r.p95() * 1000, r.maxDelay() * 1000, r.averageFps(), r.worstFps(), r.longestGap(), r.kbPerSecond());
             assertTrue(r.p95() < 0.4, "ping inflation with a huge cluster of heavy gifs: " + r.p95());
-            // When a whole gif only gets a frame every few seconds the counts per window are 0-3 and the per-gif
-            // comparison is pure quantisation noise, so it is checked only where the frame counts are meaningful.
             if (expectedFps >= 1) {
                 assertTrue(r.worstFps() >= r.averageFps() * 0.5, "a gif was starved: " + r.worstFps() + " vs " + r.averageFps());
                 assertTrue(r.worstFps() > 0.05, "a gif froze for good: " + r.worstFps());
@@ -1146,10 +1144,6 @@ class FullChainSimulationTest {
         }
     }
 
-    /**
-     * A GIF the way real ones are stored: per frame one bounding box around the few things that moved (here three blobs),
-     * the rest of the box is unchanged picture.
-     */
     private SyncGroup buildSparseGif(int groupId, int mapBase, int maps, int frames, int delayMs) throws Exception {
         FlatFileStorage storage = new FlatFileStorage(new File(dir, "g" + groupId), executor);
         byte[][] state = new byte[maps][16384];

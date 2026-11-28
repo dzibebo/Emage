@@ -70,7 +70,6 @@ final class NettyTransport implements Transport {
         return true;
     }
 
-    /** One task on the connection's own thread, so no other packet can slip between the two delimiters. */
     private void writeBundlePackets(java.util.List<PacketWrapper<?>> packets) {
         int written = 0;
         boolean opened = false;

@@ -91,11 +91,6 @@ public class SyncGroup {
 
     private record BatchItem(int index, int mapId, int prevSeq, io.netty.buffer.ByteBuf buf, int bytes) {}
 
-    /**
-     * Only one big frame at a time may be on its way to a player. Several big frames sent side by side would all be
-     * half way for the whole time (the picture is then a patchwork of two moments, always), while one after the other each
-     * of them arrives in a short burst and then stays whole until its next turn.
-     */
     private static final Map<UUID, BurstClaim> BURST_OWNERS = new ConcurrentHashMap<>();
     private static final long SMALL_BATCH_BYTES = 192L * 1024;
     private static final long CLAIM_STALE_MILLIS = 15_000;
@@ -840,7 +835,6 @@ public class SyncGroup {
         }
     }
 
-    /** Works out the few rectangles each map really needs (instead of one big bounding box) and keeps the saving for the demand estimate. */
     private void sparsify(AnimationCanvas current, List<Pending> diffs, int[] seqs) {
         long boxSum = 0;
         long sparseSum = 0;
@@ -924,7 +918,6 @@ public class SyncGroup {
             long fullBudget = fulls != null ? sink.animationFullBudget(uuid, !animating) : 0;
             long allowance = Math.max(budget - spent, fullBudget);
             if (allowance > 0 && fulls == null && boxTotal > allowance && boxTotal > SMALL_BATCH_BYTES && !burstAvailable(uuid)) {
-                // another big frame is still on its way to this player: do not even work out what this one needs, wait for it
                 diffs = null;
             }
             if (allowance > 0 && (fulls != null || diffs != null)) {
@@ -965,7 +958,6 @@ public class SyncGroup {
                     }
                     if (diffs != null && packets > 0) recordFrame(uuid, 0L);
                 } else if (total > SMALL_BATCH_BYTES && !claimBurst(uuid)) {
-                    // another big frame is still on its way to this player: wait for it instead of starting a second half-sent one
                 } else {
                     java.util.concurrent.ConcurrentLinkedDeque<BatchItem> fresh = new java.util.concurrent.ConcurrentLinkedDeque<>();
                     int[] ids = canvasMapIds;
@@ -1028,8 +1020,6 @@ public class SyncGroup {
         BurstClaim claim = BURST_OWNERS.get(uuid);
         if (claim == null || claim.owner() == this) return true;
         SyncGroup owner = claim.owner();
-        // the owner only blocks the others while it is really still serving this player; a player who walked away
-        // from it, or a frame that has not moved for a very long time, must not hold everybody else back
         if (owner.hasOpenBatch(uuid) && owner.inRangePlayers.contains(uuid)) {
             Long progress = owner.batchProgressMillis.get(uuid);
             if (progress == null || tickNowMillis - progress < CLAIM_STALE_MILLIS) return false;
@@ -1043,7 +1033,6 @@ public class SyncGroup {
         return true;
     }
 
-    /** True while a frame of any viewer is still on its way; such a group is served first so its frame is finished quickly. */
     boolean hasOpenBatches() {
         for (java.util.concurrent.ConcurrentLinkedDeque<BatchItem> batch : batches.values()) {
             if (!batch.isEmpty()) return true;
@@ -1099,7 +1088,6 @@ public class SyncGroup {
         }
     }
 
-    /** Queues the updates of a complete animation frame for one client tick. */
     private long sendCanvasBundle(UUID uuid, AnimationCanvas current, List<Pending> pendings, int[] seqs,
                                   Set<Integer> sentMaps, FrameSink sink) {
         int[] ids = canvasMapIds;
@@ -1133,7 +1121,6 @@ public class SyncGroup {
         return bytes;
     }
 
-    /** @return the bytes queued, or minus that when only some of the map's rectangles could be queued (the map then stays pending) */
     private long sendCanvasMap(UUID uuid, AnimationCanvas current, Pending pending, int[] seqs,
                                Set<Integer> sentMaps, FrameSink sink) {
         int[] ids = canvasMapIds;

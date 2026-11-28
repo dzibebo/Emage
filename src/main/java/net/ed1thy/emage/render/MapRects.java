@@ -1,23 +1,13 @@
 package net.ed1thy.emage.render;
 
-/**
- * Turns "these 8x8 cells of a map changed" into a few rectangles that cover them.
- *
- * A map packet holds exactly one rectangle, and the bounding box of everything that changed in a map is usually
- * several times bigger than the changed pixels themselves (live numbers: 12-23% of the box on the biggest GIFs). Sending
- * a few smaller rectangles instead of one big box saves most of those bytes, but every extra packet also costs
- * the proxy and the client some work, so a rectangle is only split off when it saves more than {@link #OVERHEAD} bytes.
- */
 final class MapRects {
 
-    /** What one more packet costs, in bytes of map data: the real header is about 20 bytes, the rest stands for the work every packet causes: compressing it on the proxy, decoding it and handing it to the main thread of the client. */
     static final int OVERHEAD = 256;
 
     static final int CELL = 8;
     static final int CELLS = AnimationCanvas.MAP_SIZE / CELL;
     static final int MASK_WORDS = CELLS * CELLS / 64;
 
-    /** Only tests switch this off, to compare what the rectangles save. */
     static volatile boolean enabled = true;
 
     private static final int MAX_START_RECTS = 40;
@@ -35,11 +25,6 @@ final class MapRects {
         return sum;
     }
 
-    /**
-     * @param mask bit {@code cellY * 16 + cellX} set = something changed in that 8x8 cell
-     * @param box  the pixel bounding box of everything that changed, a rectangle inside it covers no more than needed
-     * @return rectangles (x0, y0, x1, y1 inclusive) that cover every changed cell; just {@code box} when splitting does not pay
-     */
     static int[][] cover(long[] mask, int[] box) {
         int[][] single = {box};
         if (!enabled) return single;
@@ -54,7 +39,6 @@ final class MapRects {
         }
         if (cellsSet == 0) return single;
         if ((long) cellsSet * CELL * CELL + OVERHEAD >= boxCost) {
-            // even the changed cells alone fill the box, nothing to gain
             return single;
         }
 
@@ -133,7 +117,6 @@ final class MapRects {
             rects[i] = new int[]{rx0, ry0, rx1, ry1};
             cost += area(rects[i]) + OVERHEAD;
         }
-        // a split that saves only a little is not worth the extra packets (and the extra work on the proxy and the client)
         return cost * 10 < boxCost * 7 ? rects : single;
     }
 

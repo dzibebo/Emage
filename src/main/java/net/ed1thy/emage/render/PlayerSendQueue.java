@@ -46,7 +46,6 @@ final class PlayerSendQueue {
     private static final int MAX_BUNDLE_BYTES = 768 * 1024;
     private static final int MAX_BUNDLE_PACKETS = 256;
 
-    /** Whether the packets of one GIF frame may be written as a protocol bundle (the client then shows the whole frame at once). */
     static volatile boolean bundlesEnabled = true;
     private static final double OPTIMISTIC_CAPACITY = 4_194_304;
 
@@ -187,20 +186,13 @@ final class PlayerSendQueue {
         return true;
     }
 
-    /** The biggest group of packets written to the connection at once, based on its current rate. */
     int bundleLimitBytes() {
         if (!bundlesEnabled) return 0;
-        // the speed the connection really takes (not the optimistic estimate of the start): a bundle is written at once, so on a
-        // slow connection it would be a long wait for everything else
         double limit = controller.rate() * BUNDLE_SECONDS;
         if (limit < MIN_BUNDLE_BYTES) return 0;
         return (int) Math.min(MAX_BUNDLE_BYTES, limit);
     }
 
-    /**
-     * Queues one complete frame as a bundle when it fits the current budget.
-     * Like {@link #add} it takes its own reference of every buffer.
-     */
     boolean addBundle(@NotNull java.util.List<DeltaFrame> parts, int tier) {
         if (closed) return false;
         int limit = bundleLimitBytes();
@@ -550,8 +542,6 @@ final class PlayerSendQueue {
                 }
                 boolean writeAsBundle = head.bundle() != 0 && head.bundle() != unpackedBundle[t];
                 if (writeAsBundle) {
-                    // a bundle is written all at once, so it waits until the budget covers it (instead of going into debt and
-                    // making a bigger burst than the sender ever makes): the connection sees the same bursts as without bundles
                     long wanted = 0;
                     int members = 0;
                     for (DeltaFrame member : queue) {
@@ -562,7 +552,6 @@ final class PlayerSendQueue {
                     }
                     int bundleLimit = bundleLimitBytes();
                     if (bundleLimit == 0 || wanted > bundleLimit || wanted > cap) {
-                        // The rate or setting can change while a frame waits in the queue.
                         unpackedBundle[t] = head.bundle();
                         writeAsBundle = false;
                     } else if (members >= 2 && tokens < wanted) {
