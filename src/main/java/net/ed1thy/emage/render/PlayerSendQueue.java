@@ -7,9 +7,11 @@ import org.jetbrains.annotations.NotNull;
 
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Queue;
+import java.util.Deque;
 import java.util.Set;
-import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.ConcurrentLinkedDeque;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLongArray;
 import java.util.concurrent.atomic.AtomicReference;
@@ -35,6 +37,9 @@ final class PlayerSendQueue {
     private static final double BAND_SECONDS = 0.03;
     private static final int MIN_BAND_BYTES = 1536;
     private static final double INITIAL_RATE = 16_384;
+    private static final double PROBED_INITIAL_RATE = 4096;
+    private static final double SLOW_LINK_RATE = 131_072;
+    private static final int MIN_SLOW_BAND_BYTES = 160;
     private static final double STILL_LOOKAHEAD_SECONDS = 0.35;
     private static final double BUNDLE_SECONDS = BURST_SECONDS;
     private static final int MIN_BUNDLE_BYTES = 49_152;
@@ -48,6 +53,7 @@ final class PlayerSendQueue {
     private static final long PROBE_INTERVAL_NANOS = 100_000_000L;
     private static final long IDLE_PROBE_INTERVAL_NANOS = 1_000_000_000L;
     private static final long PROBE_TIMEOUT_NANOS = 4_000_000_000L;
+    private static final long MAX_OVERDUE_HOLD_NANOS = 12_000_000_000L;
     private static final long PROBE_BACKOFF_MAX_NANOS = 30_000_000_000L;
     private static final long ACTIVE_WINDOW_NANOS = 1_200_000_000L;
     private static final long PROBE_TRUST_NANOS = 3_000_000_000L;
@@ -55,12 +61,12 @@ final class PlayerSendQueue {
     private static final long IDLE_RESTART_NANOS = 3_000_000_000L;
     private static final long CLEAN_RTT_INTERVAL_NANOS = 30_000_000_000L;
     private static final long CLEAN_RTT_MAX_HOLD_NANOS = 6_000_000_000L;
-    private static final long UNPROBED_BYTES = 24_576L;
+    private static final long UNPROBED_BYTES = 4096L;
     private static final long CLEAN_RTT_EARLY_NANOS = 6_000_000_000L;
     private static final long ELEVATED_TRIGGER_NANOS = 3_000_000_000L;
 
     @SuppressWarnings("unchecked")
-    private final Queue<DeltaFrame>[] tiers = new Queue[TIERS];
+    private final Deque<DeltaFrame>[] tiers = new Deque[TIERS];
     private final int[] unpackedBundle = new int[TIERS];
     private final AtomicInteger size = new AtomicInteger();
     private final AtomicLongArray tierBytes = new AtomicLongArray(TIERS);
@@ -82,6 +88,7 @@ final class PlayerSendQueue {
     private boolean probeChecked;
     private boolean probeDisabled;
     private boolean everSampled;
+    private long overdueHoldStart;
     private int probeTimeouts;
     private long probeBackoffUntil;
     private int probeSeq;
@@ -115,7 +122,7 @@ final class PlayerSendQueue {
 
     PlayerSendQueue(@NotNull Tuning tuning) {
         for (int i = 0; i < TIERS; i++) {
-            tiers[i] = new ConcurrentLinkedQueue<>();
+            tiers[i] = new ConcurrentLinkedDeque<>();
         }
         this.minRate = Math.max(4096, tuning.minBytesPerSecond());
         this.maxRate = Math.max(this.minRate, tuning.maxBytesPerSecond());
@@ -126,14 +133,14 @@ final class PlayerSendQueue {
                 Math.max(this.minRate, tuning.maxBytesPerSecond()),
                 initialRate(tuning),
                 Math.max(20, tuning.targetDelayMs()) * 1_000_000L);
-        this.tokens = 2048;
+        this.tokens = tuning.latencyProbe() ? MIN_SLOW_BAND_BYTES : 2048;
         this.animBudget = ANIMATION_TARGET_SECONDS * capacityEstimate();
     }
 
     static double initialRate(@NotNull Tuning tuning) {
         double min = Math.max(4096, tuning.minBytesPerSecond());
         double max = Math.max(min, tuning.maxBytesPerSecond());
-        return Math.min(max, Math.max(min, INITIAL_RATE));
+        return tuning.latencyProbe() ? Math.min(max, PROBED_INITIAL_RATE) : Math.min(max, Math.max(min, INITIAL_RATE));
     }
 
     static double optimisticCapacity(double maxRate) {
@@ -226,6 +233,10 @@ final class PlayerSendQueue {
         return (int) Math.max(MIN_BAND_BYTES, Math.min(MAP_PACKET_BYTES, capacity * BAND_SECONDS));
     }
 
+    private static int slowBandBytes(double rate) {
+        return (int) Math.max(MIN_SLOW_BAND_BYTES, rate * BAND_SECONDS);
+    }
+
     int size() {
         return size.get();
     }
@@ -305,7 +316,7 @@ final class PlayerSendQueue {
         double capacity = controller.slowStart()
                 ? Math.max(controller.rate(), optimisticCapacity(maxRate))
                 : controller.rate();
-        return (Math.max(0L, tierBytes.get(TIER_ANIMATION)) + Math.max(0L, extraBytes)) / Math.max(minRate, capacity);
+        return (Math.max(0L, tierBytes.get(TIER_ANIMATION)) + Math.max(0L, extraBytes)) / capacity;
     }
 
     Set<Integer> purgeAnimation(@NotNull Set<Integer> mapIds) {
@@ -381,7 +392,7 @@ final class PlayerSendQueue {
 
     java.util.List<String> describeFull(long nowNanos) {
         java.util.List<String> lines = new java.util.ArrayList<>();
-        lines.add(String.format("    send rate limit %.0f KB/s (allowed %.0f..%.0f KB/s)%s, actually sending ~%.0f KB/s, %d MB and %d packets sent in total",
+        lines.add(String.format("    send rate limit %.1f KB/s (fallback start %.0f KB/s, ceiling %.0f KB/s)%s, actually sending ~%.0f KB/s, %d MB and %d packets sent in total",
                 controller.rate() / 1024.0, minRate / 1024.0, maxRate / 1024.0, controller.slowStart() ? ", ramping up" : "",
                 sentRateEwma / 1024.0, totalSentBytes / (1024 * 1024), totalSentPackets));
         if (bundlesWritten > 0 || bundlesRefused > 0 || bundlesEnabled) {
@@ -428,7 +439,12 @@ final class PlayerSendQueue {
         if (dt < 0) dt = 0;
         if (dt > 0.25) dt = 0.25;
         if (outstandingProbe != -1) {
-            controller.onProbeInFlight(now, now - probeSentNanos);
+            long probeAge = now - probeSentNanos;
+            controller.onProbeInFlight(now, probeAge);
+            if (overdueHoldStart == 0 && (probeBusy || totalSentBytes > probeSentBytes)
+                    && controller.isProbeOverdue(probeAge)) {
+                overdueHoldStart = now;
+            }
         }
         consumeSample(now);
         manageCleanProbe(now);
@@ -438,12 +454,14 @@ final class PlayerSendQueue {
         }
 
         double rate = controller.rate();
-        double burstCap = Math.max(rate * BURST_SECONDS, Math.min(MAP_PACKET_BYTES * 2.0, maxPacketBytes() * 2.0));
+        double burstFloor = rate < SLOW_LINK_RATE ? slowBandBytes(rate) + 16.0 : maxPacketBytes() * 2.0;
+        double burstCap = Math.max(rate * BURST_SECONDS, burstFloor);
         tokens = Math.min(tokens + rate * dt, burstCap);
 
         flushBytes = 0;
         if (!probeChecked) serviceProbe(transport, now);
-        int sent = (isEmpty() || cleanPhase != 0) ? 0 : sendPending(transport, budget, now);
+        boolean waitingForProbe = overdueHoldStart != 0 && now - overdueHoldStart < MAX_OVERDUE_HOLD_NANOS;
+        int sent = (isEmpty() || cleanPhase != 0 || waitingForProbe) ? 0 : sendPending(transport, budget, now);
         double alpha = 1.0 - Math.exp(-Math.max(dt, 0.001) / 2.0);
         sentRateEwma += (flushBytes / Math.max(dt, 0.001) - sentRateEwma) * alpha;
         totalSentPackets += sent;
@@ -454,7 +472,6 @@ final class PlayerSendQueue {
     }
 
     private int sendPending(Transport transport, SendBudget budget, long now) {
-        if (!everSampled && probeWanted && !probeDisabled && probeTimeouts == 0 && totalSentBytes >= UNPROBED_BYTES) return 0;
         boolean writable = transport.isWritable();
         boolean probing = probeWorking(now);
         long cap = probing ? Math.max(pendingCap, (long) (controller.rate() * 0.06)) : pendingCap;
@@ -462,6 +479,15 @@ final class PlayerSendQueue {
         if (probing && measured > 0) {
             cap = Math.min(cap, (long) Math.max(MAP_PACKET_BYTES * 2.5, measured * 0.5));
         }
+        double rate = controller.rate();
+        int slowBand = rate < SLOW_LINK_RATE ? slowBandBytes(rate) : 0;
+        if (slowBand > 0 || probing) {
+            long floor = slowBand > 0 ? 2L * (slowBand + 16) : MAP_PACKET_BYTES;
+            cap = Math.min(cap, Math.max(floor, (long) (rate * 0.08)));
+        }
+        long startupBytesLeft = !everSampled && outstandingProbe != -1 && probeTimeouts == 0
+                ? UNPROBED_BYTES - totalSentBytes : Long.MAX_VALUE;
+        if (startupBytesLeft <= 0) return 0;
         long pending = writable ? transport.pendingBytes() : Long.MAX_VALUE / 2;
         lastPendingSeen = writable ? pending : -1;
         lastWritableSeen = writable;
@@ -486,7 +512,7 @@ final class PlayerSendQueue {
         double animationSpent = 0;
         outer:
         for (int t = 0; t < TIERS; t++) {
-            Queue<DeltaFrame> queue = tiers[t];
+            Deque<DeltaFrame> queue = tiers[t];
             while (true) {
                 if (tokens <= 0) {
                     lastLimitedNanos = now;
@@ -498,6 +524,30 @@ final class PlayerSendQueue {
 
                 DeltaFrame head = queue.peek();
                 if (head == null) break;
+                if (slowBand > 0 && head.packetBuf().readableBytes() > slowBand) {
+                    List<ByteBuf> bands = MapPacketSplitter.split(head.packetBuf(), slowBand);
+                    if (bands != null) {
+                        if (!queue.removeFirstOccurrence(head)) {
+                            for (ByteBuf band : bands) band.release();
+                            continue;
+                        }
+                        removed(t, head);
+                        head.freeMemory();
+                        for (int i = bands.size() - 1; i >= 0; i--) {
+                            ByteBuf band = bands.get(i);
+                            queue.addFirst(new DeltaFrame(head.frameIndex(), head.mapId(), band));
+                            size.incrementAndGet();
+                            tierBytes.addAndGet(t, band.readableBytes());
+                        }
+                        continue;
+                    }
+                }
+                int headBytes = head.packetBuf().readableBytes() + 16;
+                if (sentBytes + headBytes > startupBytesLeft) break outer;
+                if (slowBand > 0 && headBytes <= slowBand + 16 && tokens < headBytes) {
+                    lastLimitedNanos = now;
+                    break outer;
+                }
                 boolean writeAsBundle = head.bundle() != 0 && head.bundle() != unpackedBundle[t];
                 if (writeAsBundle) {
                     // a bundle is written all at once, so it waits until the budget covers it (instead of going into debt and
@@ -604,7 +654,8 @@ final class PlayerSendQueue {
         if (!writable || pending >= pendingCap) {
             lastPendingAdjust = now;
             controller.cut(0.6);
-        } else if (pending <= pendingCap / 4 && now - lastLimitedNanos < 400_000_000L) {
+        } else if ((!everSampled || !probeWanted || probeDisabled) && pending <= pendingCap / 4
+                && now - lastLimitedNanos < 400_000_000L) {
             lastPendingAdjust = now;
             controller.increase();
         }
@@ -615,6 +666,7 @@ final class PlayerSendQueue {
         if (sample == null) return;
 
         everSampled = true;
+        overdueHoldStart = 0;
         probeTimeouts = 0;
         lastSampleNanos = now;
 

@@ -53,7 +53,7 @@ class FullChainSimulationTest {
     }
 
     private static final class SimulatedLink implements Transport {
-        final double bandwidth;
+        double bandwidth;
         final double rtt;
         final double highWater;
         final boolean probes;
@@ -85,6 +85,7 @@ class FullChainSimulationTest {
         double hiccupLen;
         double extraFrom = Double.MAX_VALUE;
         double extraDelay;
+        boolean proxyHidesPendingBytes;
 
         SimulatedLink withExtraDelay(double from, double delay) {
             this.extraFrom = from;
@@ -114,12 +115,12 @@ class FullChainSimulationTest {
 
         @Override
         public boolean isWritable() {
-            return pending < highWater;
+            return proxyHidesPendingBytes || pending < highWater;
         }
 
         @Override
         public long pendingBytes() {
-            return (long) pending;
+            return proxyHidesPendingBytes ? 0 : (long) pending;
         }
 
         @Override
@@ -294,9 +295,16 @@ class FullChainSimulationTest {
     }
 
     private SyncGroup buildStill(int groupId, int mapBase, int maps) throws Exception {
+        return buildStill(groupId, mapBase, maps, false);
+    }
+
+    private SyncGroup buildStill(int groupId, int mapBase, int maps, boolean validMapPackets) throws Exception {
         FlatFileStorage storage = new FlatFileStorage(new File(dir, "g" + groupId), executor);
         Map<Integer, MapFrameUpdate> updates = new HashMap<>();
-        for (int m = 0; m < maps; m++) updates.put(mapBase + m, part(0, mapBase + m, 16_500));
+        for (int m = 0; m < maps; m++) {
+            int mapId = mapBase + m;
+            updates.put(mapId, validMapPackets ? AnimationDistributionTest.noise(0, mapId, mapId) : part(0, mapId, 16_500));
+        }
         storage.saveBundledFrame(groupId, 0, updates);
         for (MapFrameUpdate update : updates.values()) update.freeMemory();
         UUID worldId = UUID.randomUUID();
@@ -400,7 +408,7 @@ class FullChainSimulationTest {
         int groupId = 1;
         for (double[] c : connections) {
             double bandwidth = c[0];
-            SyncGroup wall = buildStill(groupId, 1000 * groupId, maps);
+            SyncGroup wall = buildStill(groupId, 1000 * groupId, maps, true);
             Outcome o = simulate(List.of(wall), maps, bandwidth, c[1], 2_000_000, true, 1500, false, null);
             double ideal = maps * 16_516.0 / Math.min(bandwidth, MAX_RATE);
             System.out.printf("wall %d maps, link %9.0f B/s rtt %3.0f ms: loaded in %6.1f s (ideal %6.1f s), delivered %d, p95 delay %5.0f ms, max %5.0f ms%n",
@@ -1087,21 +1095,54 @@ class FullChainSimulationTest {
     }
 
     @Test
-    void aLinkSlowerThanTheRateFloorNeverStallsTheConnection() throws Exception {
-        // Below the configured floor (32 KB/s) the sender is overdriving the link by design, so the delay is only
-        // bounded by the queue limits; the point of this test is that pictures keep arriving and the delay never grows without bound.
-        double[][] links = {{20_000, 0.30}, {10_000, 0.50}};
+    void picturesContinueWithBoundedDelayBelowTheConfiguredStartingRate() throws Exception {
+        double[][] links = {{20_000, 0.30}, {10_000, 0.50}, {5_000, 0.60}};
         int groupId = 2700;
         for (double[] link : links) {
-            SyncGroup wall = buildStill(groupId, 1000 * groupId, 64);
+            SyncGroup wall = buildStill(groupId, 1000 * groupId, 64, true);
             Outcome o = simulate(List.of(wall), 64, link[0], link[1], 2_000_000, true, 300, false, null);
             System.out.printf("SLOW link %5.0f B/s rtt %3.0f ms: first %d of 64 maps delivered in 300 s, p95 delay %5.0f ms, max delay %5.0f ms%n",
                     link[0], link[1] * 1000, o.delivered(), o.p95DelaySeconds() * 1000, o.maxDelaySeconds() * 1000);
-            double bound = link[0] >= 20_000 ? 5.0 : 14.0;
-            assertTrue(o.maxDelaySeconds() < bound, "a link of " + link[0] + " B/s is bounded by the queue limits, not unbounded: " + o.maxDelaySeconds());
+            double bound = link[0] >= 10_000 ? 0.5 : 0.75;
+            assertTrue(o.maxDelaySeconds() < bound, "queue delay on " + link[0] + " B/s: " + o.maxDelaySeconds());
             assertTrue(o.delivered() >= 8, "pictures must keep arriving on a very slow link: " + o.delivered());
             wall.cleanup();
             groupId++;
+        }
+    }
+
+    @Test
+    void theSenderRecoversAfterBandwidthFallsBehindAProxy() {
+        SimulatedLink link = new SimulatedLink(200_000, 0.3, 2_000_000, true);
+        link.proxyHidesPendingBytes = true;
+        PlayerSendQueue queue = new PlayerSendQueue(new PlayerSendQueue.Tuning(MIN_RATE, MAX_RATE, 98_304, TARGET_DELAY_MS, true));
+        SendBudget budget = new SendBudget(16_777_216);
+        double peak = 0;
+        double latePeak = 0;
+        double dt = 0.02;
+        try {
+            for (int step = 1; step <= 100 * 50; step++) {
+                double t = step * dt;
+                link.nowSec = t;
+                if (step == 400) link.bandwidth = 10_000;
+                long now = BASE_NANOS + step * 20_000_000L;
+                budget.refill(now);
+                link.deliverPongs(queue);
+                if (queue.isEmpty()) {
+                    MapFrameUpdate update = AnimationDistributionTest.update(0, step, 0, 0, 128, 128, 1);
+                    queue.add(update.parts()[0], 1);
+                    update.freeMemory();
+                }
+                queue.flush(link, budget, now);
+                link.advance(dt);
+                if (step >= 400) peak = Math.max(peak, link.pending / link.bandwidth);
+                if (t >= 70) latePeak = Math.max(latePeak, link.pending / link.bandwidth);
+            }
+            System.out.printf("PROXY DROP 200 to 10 KB/s: peak %.0f ms, peak after 70 s %.0f ms%n", peak * 1000, latePeak * 1000);
+            assertTrue(peak < 13.0, "the queue must stop growing after the drop: " + peak);
+            assertTrue(latePeak < 0.75, "the sender must recover below its configured starting rate: " + latePeak);
+        } finally {
+            queue.drain();
         }
     }
 

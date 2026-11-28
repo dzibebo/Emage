@@ -4,7 +4,7 @@ import java.util.Arrays;
 
 final class RateController {
 
-    private static final double ABSOLUTE_MIN_RATE = 16_384;
+    private static final double ABSOLUTE_MIN_RATE = 512;
     private static final int RTT_BUCKETS = 10;
     private static final long RTT_BUCKET_NANOS = 1_000_000_000L;
     private static final long DELIVERY_WINDOW_NANOS = 400_000_000L;
@@ -18,7 +18,6 @@ final class RateController {
     private static final double NEAR_PEAK_GROWTH = 1.03;
     private static final double SEVERE_ABOVE = 3.0;
 
-    private final double minRate;
     private final double maxRate;
     private final long targetDelayNanos;
 
@@ -58,10 +57,9 @@ final class RateController {
     private long rttBucketStart;
 
     RateController(double minRate, double maxRate, double initialRate, long targetDelayNanos) {
-        this.minRate = minRate;
         this.maxRate = Math.max(minRate, maxRate);
         this.targetDelayNanos = targetDelayNanos;
-        this.rate = Math.min(this.maxRate, Math.max(minRate, initialRate));
+        this.rate = Math.min(this.maxRate, Math.max(ABSOLUTE_MIN_RATE, initialRate));
     }
 
     double rate() {
@@ -151,12 +149,18 @@ final class RateController {
     }
 
     void onProbeInFlight(long now, long ageNanos) {
-        if (lastBaseRtt <= 0) return;
-        long threshold = Math.max((long) (targetDelayNanos * SEVERE_ABOVE), IN_FLIGHT_BACKSTOP_NANOS);
-        if (ageNanos - lastBaseRtt > threshold) {
+        if (isProbeOverdue(ageNanos)) {
             lastCongestionReason = "probe overdue";
             congestion(now, true, true);
         }
+    }
+
+    boolean isProbeOverdue(long ageNanos) {
+        if (lastBaseRtt <= 0) return false;
+        long threshold = lastBaseRtt >= 150_000_000L && rate < 524_288
+                ? Math.max(targetDelayNanos * 2, 60_000_000L)
+                : Math.max((long) (targetDelayNanos * SEVERE_ABOVE), IN_FLIGHT_BACKSTOP_NANOS);
+        return ageNanos - lastBaseRtt > threshold;
     }
 
     private void updateDelivery(long now, long sentBytes) {
@@ -197,18 +201,6 @@ final class RateController {
         peakDelivery = peak;
     }
 
-    double minimumRate() {
-        double peak = peakDelivery;
-        if (peak > 0 && peak < minRate) {
-            return Math.max(ABSOLUTE_MIN_RATE, peak * 0.7);
-        }
-        return minRate;
-    }
-
-    private double floorRate() {
-        return minimumRate();
-    }
-
     private static long median(long[] values, int count) {
         long[] copy = Arrays.copyOf(values, count);
         Arrays.sort(copy);
@@ -229,8 +221,7 @@ final class RateController {
             target = Math.min(target, peakDelivery * 0.7);
         }
         target = Math.max(target, rate * 0.3);
-        target = Math.max(target, floorRate());
-        rate = Math.min(rate, Math.max(minimumRate(), target));
+        lowerRate(target);
         recoverTo = before * 0.85;
         slowStart = false;
     }
@@ -239,7 +230,7 @@ final class RateController {
         long cooldown = Math.max(250_000_000L, lastBaseRtt);
         if (now - lastDecreaseNanos < cooldown) return;
         lastDecreaseNanos = now;
-        rate = Math.max(floorRate(), rate * factor);
+        lowerRate(rate * factor);
         slowStart = false;
     }
 
@@ -248,6 +239,8 @@ final class RateController {
         double next;
         if (slowStart) {
             next = rate * slowStartGrowth();
+        } else if (rate < 65_536) {
+            next = rate * 1.16;
         } else if (recoverTo > 0 && rate < recoverTo) {
             next = rate * 1.12 + 8192;
         } else if (rate < peakDelivery * 0.4) {
@@ -270,8 +263,12 @@ final class RateController {
     }
 
     void cut(double factor) {
-        rate = Math.max(minimumRate(), rate * factor);
+        lowerRate(rate * factor);
         slowStart = false;
+    }
+
+    private void lowerRate(double target) {
+        rate = Math.max(ABSOLUTE_MIN_RATE, target);
     }
 
     private final long[] statDelays = new long[64];
