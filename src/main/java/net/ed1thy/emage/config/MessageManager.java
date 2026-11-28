@@ -10,6 +10,8 @@ import org.jetbrains.annotations.NotNull;
 
 public class MessageManager {
 
+    private String chunkFrameLimitRaw;
+
     private final ConfigManager configManager;
     private final MiniMessage miniMessage;
 
@@ -120,6 +122,8 @@ public class MessageManager {
         this.processErrorRaw = config.getString("messages.process-error", "<red>Не удалось обработать изображение: <gray><error>");
         this.readErrorRaw = config.getString("messages.read-error", "<red>Ошибка чтения изображения: <gray><error>");
         this.notEnoughFramesRaw = config.getString("messages.not-enough-frames", "<red>Обнаружены недостающие рамки на этой стене. Пропущенное место подсвечено.");
+        this.chunkFrameLimitRaw = config.getString("messages.chunk-frame-limit",
+                "<red>В чанке (<chunk_x>, <chunk_z>) можно разместить не больше <limit> рамок Emage.</red>");
         this.gifSizeLimitRaw = config.getString("messages.gif-size-limit", "<red>GIF ограничены максимальным размером сетки <color:#f3c6bb><max_width>x<max_height></color>.");
         this.imageSizeLimitRaw = config.getString("messages.image-size-limit", "<red>Изображения ограничены максимальным размером сетки <color:#f3c6bb><max_width>x<max_height></color>.");
         this.gifFrameLimitRaw = config.getString("messages.gif-frame-limit", "<red>GIF ограничены максимум <color:#f3c6bb><max_frames></color> кадрами. (В предоставленной GIF: <color:#f3c6bb><frames></color>)");
@@ -255,6 +259,14 @@ public class MessageManager {
                 .replace("<max_width>", String.valueOf(maxWidth))
                 .replace("<max_height>", String.valueOf(maxHeight));
         audience.sendMessage(prefix.append(miniMessage.deserialize(raw)));
+        playSafely(audience, errorSound);
+    }
+
+    public void sendChunkFrameLimit(@NotNull Audience audience, int chunkX, int chunkZ, int limit) {
+        audience.sendMessage(prefix.append(miniMessage.deserialize(chunkFrameLimitRaw
+                .replace("<chunk_x>", String.valueOf(chunkX))
+                .replace("<chunk_z>", String.valueOf(chunkZ))
+                .replace("<limit>", String.valueOf(limit)))));
         playSafely(audience, errorSound);
     }
 

@@ -20,4 +20,8 @@ public record MapMetadata(
     public boolean isAnimated() {
         return totalFrames > 1 && delayMs > 0;
     }
+
+    public boolean exceedsGridSize(int maxSize) {
+        return columns > maxSize || rows > maxSize;
+    }
 }

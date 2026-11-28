@@ -22,6 +22,7 @@ import net.ed1thy.emage.storage.FlatFileStorage;
 import net.ed1thy.emage.storage.MapMetadataRepository;
 import net.ed1thy.emage.util.GridUtil;
 import org.bukkit.Bukkit;
+import org.bukkit.Chunk;
 import org.bukkit.Material;
 import org.bukkit.entity.Entity;
 import org.bukkit.entity.ItemFrame;
@@ -345,7 +346,7 @@ public class CommandRegistry {
                                     }
 
                                     if (!nodes.isEmpty()) {
-                                        SyncGroup group = new SyncGroup(meta, new CopyOnWriteArrayList<>(nodes), flatFileStorage, renderManager.getGlobalFrameCache(), vtExecutor, null, renderManager.getViewDistance());
+                                        SyncGroup group = new SyncGroup(meta, new CopyOnWriteArrayList<>(nodes), flatFileStorage, renderManager.getGlobalFrameCache(), vtExecutor, null, renderManager.getViewDistance(), configManager.maxGifGridSize);
                                         renderManager.registerSyncGroup(groupId, group);
                                         restoredGroups++;
                                     }
@@ -530,7 +531,7 @@ public class CommandRegistry {
                         List<Integer> groupMapIds = repository.getMapIdsForGroup(meta.syncGroupID());
 
                         Bukkit.getScheduler().runTask(plugin, () -> {
-                            SyncGroup group = renderManager.getSyncGroup(meta.syncGroupID());
+                            if (!hasMap(clickedFrame, oldMapId) || isReserved(clickedFrame)) return;
                             List<ItemFrame> wallFrames = findContiguousEmageFrames(clickedFrame, groupMapIds);
                             Set<UUID> wallFrameUuids = wallFrames.stream().map(Entity::getUniqueId).collect(Collectors.toSet());
 
@@ -551,65 +552,53 @@ public class CommandRegistry {
                                 return;
                             }
 
-                            for (ItemFrame f : wallFrames) {
-                                f.getPersistentDataContainer().remove(interactListener.getEmageKey());
-                                f.getPersistentDataContainer().remove(interactListener.getLoadingKey());
-                                f.setItem(new ItemStack(Material.AIR));
-                                f.setVisible(true);
-
-                                if (group != null) {
-                                    group.getNodes().removeIf(node -> node.getFrameUUID().equals(f.getUniqueId()));
+                            startImagePipeline(player, url, gridData, wallFrames, () -> {
+                                SyncGroup group = renderManager.getSyncGroup(meta.syncGroupID());
+                                for (ItemFrame frame : wallFrames) {
+                                    frame.getPersistentDataContainer().remove(interactListener.getEmageKey());
+                                    frame.getPersistentDataContainer().remove(interactListener.getLoadingKey());
+                                    frame.setItem(new ItemStack(Material.AIR));
+                                    frame.setVisible(true);
+                                    if (group != null) {
+                                        group.getNodes().removeIf(node -> node.getFrameUUID().equals(frame.getUniqueId()));
+                                    }
+                                    chunkTrackerListener.removeNodeFromCache(frame.getUniqueId(), frame.getLocation().getChunk().getChunkKey());
+                                    if (!gridData.frames().contains(frame)) {
+                                        repository.removePlacedFrameByUUIDAsync(frame.getUniqueId());
+                                    }
                                 }
-                                chunkTrackerListener.removeNodeFromCache(f.getUniqueId(), f.getLocation().getChunk().getChunkKey());
-                            }
-
-                            if (group != null && group.getNodes().isEmpty()) {
-                                renderManager.unregisterSyncGroup(meta.syncGroupID());
-                            }
-                            renderManager.clearQueue(player.getUniqueId());
-
-                            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-                                try {
-                                    repository.removePlacedFrames(wallFrames);
-                                } catch (Exception e) {
-                                    plugin.getLogger().warning("Failed GC cleanup on overwrite: " + e.getMessage());
+                                if (group != null && group.getNodes().isEmpty()) {
+                                    renderManager.unregisterSyncGroup(meta.syncGroupID());
                                 }
+                                renderManager.clearQueue(player.getUniqueId());
                             });
-
-                            startImagePipeline(player, url, gridData);
                         });
                     } else {
                         Bukkit.getScheduler().runTask(plugin, () -> {
-                            clickedFrame.getPersistentDataContainer().remove(interactListener.getEmageKey());
-                            clickedFrame.getPersistentDataContainer().remove(interactListener.getLoadingKey());
-                            clickedFrame.setItem(new ItemStack(Material.AIR));
-                            clickedFrame.setVisible(true);
-                            chunkTrackerListener.removeNodeFromCache(clickedFrame.getUniqueId(), clickedFrame.getLocation().getChunk().getChunkKey());
-                            detectAndStartPipeline(player, url, inputColumns, inputRows, clickedFrame);
+                            if (!hasMap(clickedFrame, oldMapId) || isReserved(clickedFrame)) return;
+                            detectAndStartPipeline(player, url, inputColumns, inputRows, clickedFrame, List.of(clickedFrame), () -> {
+                                clickedFrame.getPersistentDataContainer().remove(interactListener.getEmageKey());
+                                chunkTrackerListener.removeNodeFromCache(clickedFrame.getUniqueId(), clickedFrame.getLocation().getChunk().getChunkKey());
+                            });
                         });
                     }
                 } catch (Exception e) {
-                    plugin.getLogger().warning("Failed to clean up old grid during overwrite: " + e.getMessage());
-                    Bukkit.getScheduler().runTask(plugin, () -> {
-                        clickedFrame.getPersistentDataContainer().remove(interactListener.getEmageKey());
-                        clickedFrame.getPersistentDataContainer().remove(interactListener.getLoadingKey());
-                        clickedFrame.setItem(new ItemStack(Material.AIR));
-                        clickedFrame.setVisible(true);
-                        chunkTrackerListener.removeNodeFromCache(clickedFrame.getUniqueId(), clickedFrame.getLocation().getChunk().getChunkKey());
-                        detectAndStartPipeline(player, url, inputColumns, inputRows, clickedFrame);
-                    });
+                    plugin.getLogger().warning("Failed to inspect old grid during overwrite: " + e.getMessage());
+                    Bukkit.getScheduler().runTask(plugin, () -> messageManager.sendReadError(player, messageManager.getErrorUnknown()));
                 }
             });
         } else {
-            detectAndStartPipeline(player, url, inputColumns, inputRows, clickedFrame);
+            detectAndStartPipeline(player, url, inputColumns, inputRows, clickedFrame, List.of(), () -> {});
         }
     }
 
-    private void detectAndStartPipeline(Player player, String url, int inputColumns, int inputRows, ItemFrame clickedFrame) {
+    private void detectAndStartPipeline(Player player, String url, int inputColumns, int inputRows, ItemFrame clickedFrame,
+                                        List<ItemFrame> replaced, Runnable beforeApply) {
         GridUtil.GridData gridData;
         try {
             gridData = GridUtil.detectGrid(clickedFrame, inputColumns, inputRows, configManager.maxImageGridSize, f ->
-                    f.getItem().getType() == Material.AIR && !f.getPersistentDataContainer().has(interactListener.getEmageKey(), PersistentDataType.INTEGER));
+                    replaced.contains(f) || (f.getItem().getType() == Material.AIR
+                            && !f.getPersistentDataContainer().has(interactListener.getEmageKey(), PersistentDataType.INTEGER)));
             if (gridData == null) {
                 if (inputColumns == -1) messageManager.sendAutoDetectFailed(player);
                 else messageManager.sendNotEnoughFrames(player, inputColumns, inputRows);
@@ -621,7 +610,37 @@ public class CommandRegistry {
             else messageManager.sendNotEnoughFrames(player, inputColumns, inputRows);
             return;
         }
-        startImagePipeline(player, url, gridData);
+        startImagePipeline(player, url, gridData, replaced, beforeApply);
+    }
+
+    private boolean fitsChunkFrameLimit(Player player, List<ItemFrame> frames, List<ItemFrame> replaced) {
+        Map<Long, Chunk> chunks = new HashMap<>();
+        Map<Long, Integer> incoming = new HashMap<>();
+        for (ItemFrame frame : frames) {
+            Chunk chunk = frame.getLocation().getChunk();
+            chunks.putIfAbsent(chunk.getChunkKey(), chunk);
+            incoming.merge(chunk.getChunkKey(), 1, Integer::sum);
+        }
+        Set<UUID> replacedIds = replaced.stream().map(Entity::getUniqueId).collect(Collectors.toSet());
+        for (Chunk chunk : chunks.values()) {
+            int occupied = 0;
+            int removed = 0;
+            for (Entity entity : chunk.getEntities()) {
+                if (!(entity instanceof ItemFrame frame)) continue;
+                var data = frame.getPersistentDataContainer();
+                if (data.has(interactListener.getEmageKey(), PersistentDataType.INTEGER)
+                        || data.has(interactListener.getLoadingKey(), PersistentDataType.BYTE)) {
+                    occupied++;
+                    if (replacedIds.contains(frame.getUniqueId())) removed++;
+                }
+            }
+            int projected = occupied - removed + incoming.get(chunk.getChunkKey());
+            if (projected > configManager.maxMapFramesPerChunk && projected > occupied) {
+                messageManager.sendChunkFrameLimit(player, chunk.getX(), chunk.getZ(), configManager.maxMapFramesPerChunk);
+                return false;
+            }
+        }
+        return true;
     }
 
     private void spawnMissingParticle(Player player, ItemFrame frame, GridUtil.MissingFrameException e) {
@@ -629,20 +648,39 @@ public class CommandRegistry {
         player.spawnParticle(org.bukkit.Particle.DUST, loc, 40, 0.2, 0.2, 0.2, new org.bukkit.Particle.DustOptions(org.bukkit.Color.RED, 1.5f));
     }
 
+    private boolean hasMap(ItemFrame frame, int mapId) {
+        return frame.isValid() && Objects.equals(mapId,
+                frame.getPersistentDataContainer().get(interactListener.getEmageKey(), PersistentDataType.INTEGER));
+    }
+
+    private boolean isReserved(ItemFrame frame) {
+        return frame.getPersistentDataContainer().has(interactListener.getLoadingKey(), PersistentDataType.BYTE);
+    }
+
     private void revertLoadingSpinner(List<ItemFrame> frames) {
         Bukkit.getScheduler().runTask(plugin, () -> {
             for (ItemFrame frame : frames) {
-                frame.setGlowing(false);
                 frame.getPersistentDataContainer().remove(interactListener.getLoadingKey());
                 if (frame.getItem().getType() == Material.CLOCK) {
+                    frame.setGlowing(false);
                     frame.setItem(new ItemStack(Material.AIR));
                 }
             }
         });
     }
 
-    private void finalizeFrameApplication(Player player, List<ItemFrame> gridFrames, MapMetadata meta, List<Integer> mapIds, int columns, int rows, Map<Integer, MapFrameUpdate> baseFrame, Runnable decrementTask) {
+    private void finalizeFrameApplication(Player player, List<ItemFrame> gridFrames, MapMetadata meta,
+                                          List<Integer> mapIds, Map<Integer, MapFrameUpdate> baseFrame,
+                                          List<ItemFrame> reservedFrames, Runnable beforeApply, Runnable decrementTask) {
         try {
+            if (reservedFrames.stream().anyMatch(frame -> !frame.isValid() || !isReserved(frame))) {
+                if (baseFrame != null) baseFrame.values().forEach(MapFrameUpdate::freeMemory);
+                revertLoadingSpinner(reservedFrames);
+                messageManager.clearActionBar(player);
+                messageManager.sendNoFrame(player);
+                return;
+            }
+            beforeApply.run();
             List<FrameNode> nodes = new ArrayList<>();
             com.github.retrooper.packetevents.protocol.player.User user = com.github.retrooper.packetevents.PacketEvents.getAPI().getPlayerManager().getUser(player);
 
@@ -697,17 +735,11 @@ public class CommandRegistry {
                 }
             }
 
-            Bukkit.getScheduler().runTaskAsynchronously(plugin, () -> {
-                try {
-                    repository.addPlacedFrames(meta.syncGroupID(), gridFrames);
-                } catch (Exception e) {
-                    plugin.getLogger().warning("Failed to register placed frames in DB: " + e.getMessage());
-                }
-            });
+            repository.addPlacedFramesAsync(meta.syncGroupID(), gridFrames);
 
             SyncGroup group = renderManager.getSyncGroup(meta.syncGroupID());
             if (group == null) {
-                group = new SyncGroup(meta, new CopyOnWriteArrayList<>(nodes), flatFileStorage, renderManager.getGlobalFrameCache(), vtExecutor, baseFrame, renderManager.getViewDistance());
+                group = new SyncGroup(meta, new CopyOnWriteArrayList<>(nodes), flatFileStorage, renderManager.getGlobalFrameCache(), vtExecutor, baseFrame, renderManager.getViewDistance(), configManager.maxGifGridSize);
                 final SyncGroup finalGroup = group;
                 Bukkit.getScheduler().runTaskLater(plugin, () -> {
                     renderManager.registerSyncGroup(meta.syncGroupID(), finalGroup);
@@ -722,7 +754,7 @@ public class CommandRegistry {
                                     " in world " + loc.getWorld().getName());
 
             messageManager.clearActionBar(player);
-            messageManager.sendSuccess(player, columns * rows, meta.syncGroupID());
+            messageManager.sendSuccess(player, gridFrames.size(), meta.syncGroupID());
         } finally {
             decrementTask.run();
         }
@@ -889,10 +921,31 @@ public class CommandRegistry {
         return messageManager.getErrorUnknown();
     }
 
-    private void startImagePipeline(Player player, String url, GridUtil.GridData gridData) {
+    private void rejectOversizedGif(Player player, List<ItemFrame> frames, Runnable decrementTask) {
+        messageManager.sendGifSizeLimit(player, configManager.maxGifGridSize, configManager.maxGifGridSize);
+        messageManager.clearActionBar(player);
+        revertLoadingSpinner(frames);
+        decrementTask.run();
+    }
+
+    private void startImagePipeline(Player player, String url, GridUtil.GridData gridData,
+                                    List<ItemFrame> replaced, Runnable beforeApply) {
         int finalColumns = gridData.columns();
         int finalRows = gridData.rows();
         List<ItemFrame> gridFrames = gridData.frames();
+
+        Set<ItemFrame> reserved = new LinkedHashSet<>(gridFrames);
+        reserved.addAll(replaced);
+        if (reserved.stream().anyMatch(frame -> !frame.isValid() || isReserved(frame))) {
+            messageManager.sendProtectedFrame(player);
+            return;
+        }
+        if (activeProcessingTasks.get() >= configManager.maxConcurrentTasks) {
+            messageManager.sendMaxTasksReached(player);
+            return;
+        }
+        if (!fitsChunkFrameLimit(player, gridFrames, replaced)) return;
+        List<ItemFrame> reservedFrames = List.copyOf(reserved);
 
         playerCooldowns.put(player.getUniqueId(), System.currentTimeMillis());
         activeProcessingTasks.incrementAndGet();
@@ -905,15 +958,18 @@ public class CommandRegistry {
         };
 
         try {
-            for (ItemFrame frame : gridFrames) {
-                frame.setItem(new ItemStack(Material.CLOCK));
-                frame.setGlowing(true);
+            for (ItemFrame frame : reservedFrames) {
+                if (frame.getItem().getType() == Material.AIR) {
+                    frame.setItem(new ItemStack(Material.CLOCK));
+                    frame.setGlowing(true);
+                }
                 frame.getPersistentDataContainer().set(interactListener.getLoadingKey(), PersistentDataType.BYTE, (byte) 1);
             }
 
             messageManager.sendProcessing(player, finalColumns, finalRows);
             messageManager.sendDownloading(player);
         } catch (Exception e) {
+            revertLoadingSpinner(reservedFrames);
             decrementTask.run();
             throw e;
         }
@@ -923,10 +979,15 @@ public class CommandRegistry {
                 Optional<MapMetadata> urlMeta = repository.getMetadataByUrl(url, finalColumns, finalRows);
                 if (urlMeta.isPresent() && flatFileStorage.groupExists(urlMeta.get().syncGroupID())) {
                     MapMetadata meta = urlMeta.get();
+                    if (meta.isAnimated() && meta.exceedsGridSize(configManager.maxGifGridSize)) {
+                        rejectOversizedGif(player, reservedFrames, decrementTask);
+                        return;
+                    }
                     List<Integer> mapIds = repository.getMapIdsForGroup(meta.syncGroupID());
                     if (mapIds.size() == finalColumns * finalRows) {
                         Bukkit.getScheduler().runTask(plugin, () -> {
-                            finalizeFrameApplication(player, gridFrames, meta, mapIds, finalColumns, finalRows, null, decrementTask);
+                            finalizeFrameApplication(player, gridFrames, meta, mapIds, null,
+                                    reservedFrames, beforeApply, decrementTask);
                         });
                         return;
                     }
@@ -940,7 +1001,7 @@ public class CommandRegistry {
                     String friendlyError = getFriendlyErrorMessage(throwable);
                     messageManager.sendError(player, friendlyError);
                     messageManager.clearActionBar(player);
-                    revertLoadingSpinner(gridFrames);
+                    revertLoadingSpinner(reservedFrames);
                     decrementTask.run();
 
                     if (isLikelyNonImageUrl(url)) {
@@ -964,10 +1025,15 @@ public class CommandRegistry {
 
                         if (existingMeta.isPresent() && flatFileStorage.groupExists(existingMeta.get().syncGroupID())) {
                             MapMetadata meta = existingMeta.get();
+                            if (meta.isAnimated() && meta.exceedsGridSize(configManager.maxGifGridSize)) {
+                                rejectOversizedGif(player, reservedFrames, decrementTask);
+                                return;
+                            }
                             List<Integer> mapIds = repository.getMapIdsForGroup(meta.syncGroupID());
                             if (mapIds.size() == finalColumns * finalRows) {
                                 Bukkit.getScheduler().runTask(plugin, () -> {
-                                    finalizeFrameApplication(player, gridFrames, meta, mapIds, finalColumns, finalRows, null, decrementTask);
+                                    finalizeFrameApplication(player, gridFrames, meta, mapIds, null,
+                                            reservedFrames, beforeApply, decrementTask);
                                 });
                                 return;
                             }
@@ -986,7 +1052,7 @@ public class CommandRegistry {
                             if (img == null) {
                                 messageManager.sendReadError(player, messageManager.getUnsupportedFormat());
                                 messageManager.clearActionBar(player);
-                                revertLoadingSpinner(gridFrames);
+                                revertLoadingSpinner(reservedFrames);
                                 decrementTask.run();
 
                                 if (isLikelyNonImageUrl(url)) {
@@ -1004,23 +1070,20 @@ public class CommandRegistry {
                         boolean isAnimated = totalFrames > 1;
 
                         if (isAnimated && (finalColumns > configManager.maxGifGridSize || finalRows > configManager.maxGifGridSize)) {
-                            messageManager.sendGifSizeLimit(player, configManager.maxGifGridSize, configManager.maxGifGridSize);
-                            messageManager.clearActionBar(player);
-                            revertLoadingSpinner(gridFrames);
-                            decrementTask.run();
+                            rejectOversizedGif(player, reservedFrames, decrementTask);
                             return;
                         }
                         if (!isAnimated && (finalColumns > configManager.maxImageGridSize || finalRows > configManager.maxImageGridSize)) {
                             messageManager.sendImageSizeLimit(player, configManager.maxImageGridSize, configManager.maxImageGridSize);
                             messageManager.clearActionBar(player);
-                            revertLoadingSpinner(gridFrames);
+                            revertLoadingSpinner(reservedFrames);
                             decrementTask.run();
                             return;
                         }
                         if (isAnimated && totalFrames > configManager.maxGifFrames) {
                             messageManager.sendGifFrameLimit(player, configManager.maxGifFrames, totalFrames);
                             messageManager.clearActionBar(player);
-                            revertLoadingSpinner(gridFrames);
+                            revertLoadingSpinner(reservedFrames);
                             decrementTask.run();
                             return;
                         }
@@ -1042,7 +1105,7 @@ public class CommandRegistry {
                                 messageManager.sendImageSizeLimit(player, fits, fits);
                             }
                             messageManager.clearActionBar(player);
-                            revertLoadingSpinner(gridFrames);
+                            revertLoadingSpinner(reservedFrames);
                             decrementTask.run();
                             return;
                         }
@@ -1058,20 +1121,21 @@ public class CommandRegistry {
                                 err.printStackTrace();
                                 messageManager.sendProcessError(player, getFriendlyErrorMessage(err));
                                 messageManager.clearActionBar(player);
-                                revertLoadingSpinner(gridFrames);
+                                revertLoadingSpinner(reservedFrames);
                                 decrementTask.run();
                                 return;
                             }
 
                             Bukkit.getScheduler().runTask(plugin, () -> {
-                                finalizeFrameApplication(player, gridFrames, meta, mapIds, finalColumns, finalRows, baseFrame, decrementTask);
+                                finalizeFrameApplication(player, gridFrames, meta, mapIds, baseFrame,
+                                        reservedFrames, beforeApply, decrementTask);
                             });
                         });
 
                     } catch (Exception e) {
                         messageManager.sendReadError(player, getFriendlyErrorMessage(e));
                         messageManager.clearActionBar(player);
-                        revertLoadingSpinner(gridFrames);
+                        revertLoadingSpinner(reservedFrames);
                         closeStreamQuietly(inputStream);
                         decrementTask.run();
                     }
@@ -1087,6 +1151,11 @@ public class CommandRegistry {
             return;
         }
 
+        if (isReserved(clickedFrame)) {
+            messageManager.sendProtectedFrame(player);
+            return;
+        }
+
         if (!clickedFrame.getPersistentDataContainer().has(interactListener.getEmageKey(), PersistentDataType.INTEGER)) {
             messageManager.sendNotEmageFrame(player);
             return;
@@ -1099,6 +1168,7 @@ public class CommandRegistry {
                 Optional<MapMetadata> metaOpt = repository.getMetadataByMapId(mapId);
                 if (metaOpt.isEmpty()) {
                     Bukkit.getScheduler().runTask(plugin, () -> {
+                        if (!hasMap(clickedFrame, mapId) || isReserved(clickedFrame)) return;
                         clickedFrame.getPersistentDataContainer().remove(interactListener.getEmageKey());
                         clickedFrame.setItem(new ItemStack(Material.AIR));
                         clickedFrame.setVisible(true);
@@ -1122,8 +1192,13 @@ public class CommandRegistry {
                 List<Integer> groupMapIds = repository.getMapIdsForGroup(meta.syncGroupID());
 
                 Bukkit.getScheduler().runTask(plugin, () -> {
+                    if (!hasMap(clickedFrame, mapId)) return;
                     SyncGroup group = renderManager.getSyncGroup(meta.syncGroupID());
                     List<ItemFrame> wallFrames = findContiguousEmageFrames(clickedFrame, groupMapIds);
+                    if (wallFrames.stream().anyMatch(this::isReserved)) {
+                        messageManager.sendProtectedFrame(player);
+                        return;
+                    }
                     Set<Integer> removedMapIds = new HashSet<>();
 
                     for (ItemFrame f : wallFrames) {

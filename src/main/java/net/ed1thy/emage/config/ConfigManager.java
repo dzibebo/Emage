@@ -29,6 +29,7 @@ public class ConfigManager {
     public int maxGifFrames;
     public int maxGifGridSize;
     public int maxImageGridSize;
+    public int maxMapFramesPerChunk;
 
     public int maxFileSizeMb;
     public int connectTimeoutSeconds;
@@ -53,7 +54,10 @@ public class ConfigManager {
         this.plugin = plugin;
     }
 
-    public static final int CONFIG_VERSION = 8;
+    public static final int CONFIG_VERSION = 9;
+    private static final int MAX_GIF_GRID_SIZE = 5;
+    private static final int DEFAULT_CHUNK_FRAME_LIMIT = 256;
+    private static final int DEFAULT_PLAYER_RATE = 16 * 1024 * 1024;
 
     public static boolean migrate(@NotNull FileConfiguration config) {
         if (config.getInt("config-version", 1) >= CONFIG_VERSION) return false;
@@ -66,8 +70,11 @@ public class ConfigManager {
         upgradeDefault(config, "performance.max-bytes-per-second-per-player", 16777216, 67108864);
         upgradeDefault(config, "performance.min-bytes-per-second-per-player", 262144, 32768);
         upgradeDefault(config, "performance.animated-view-distance-blocks", 32, 48);
-        upgradeDefault(config, "quality.max-gif-grid-size", 5, 10);
-        upgradeDefault(config, "quality.max-gif-grid-size", 16, 10);
+        upgradeDefault(config, "performance.max-bytes-per-second-per-player", 67108864, DEFAULT_PLAYER_RATE);
+        config.set("quality.max-gif-grid-size", gifGridSize(config));
+        if (!config.contains("rate-limits.max-map-frames-per-chunk", true)) {
+            config.set("rate-limits.max-map-frames-per-chunk", DEFAULT_CHUNK_FRAME_LIMIT);
+        }
         config.set("config-version", CONFIG_VERSION);
         return true;
     }
@@ -76,6 +83,10 @@ public class ConfigManager {
         if (config.contains(path) && config.getInt(path) == oldDefault) {
             config.set(path, newDefault);
         }
+    }
+
+    private static int gifGridSize(FileConfiguration config) {
+        return Math.clamp(config.getInt("quality.max-gif-grid-size", MAX_GIF_GRID_SIZE), 1, MAX_GIF_GRID_SIZE);
     }
 
     public void load() {
@@ -90,7 +101,7 @@ public class ConfigManager {
         this.maxPacketsPerTick = config.getInt("performance.max-packets-per-tick", 64);
         this.viewDistanceBlocks = config.getInt("performance.view-distance-blocks", 96);
         this.animatedViewDistanceBlocks = config.getInt("performance.animated-view-distance-blocks", 48);
-        this.maxBytesPerSecondPerPlayer = Math.max(16384, config.getInt("performance.max-bytes-per-second-per-player", 67108864));
+        this.maxBytesPerSecondPerPlayer = Math.max(16384, config.getInt("performance.max-bytes-per-second-per-player", DEFAULT_PLAYER_RATE));
         this.maxTotalBytesPerSecond = Math.max(1048576, config.getInt("performance.max-total-bytes-per-second", 67108864));
         this.minBytesPerSecondPerPlayer = Math.max(4096, config.getInt("performance.min-bytes-per-second-per-player", 32768));
         this.maxPendingBytesPerPlayer = Math.max(33000, config.getInt("performance.max-pending-bytes-per-player", 98304));
@@ -105,8 +116,9 @@ public class ConfigManager {
         this.dbPoolSize = config.getInt("storage.database.pool-size", 2);
 
         this.maxGifFrames = config.getInt("quality.max-gif-frames", 240);
-        this.maxGifGridSize = config.getInt("quality.max-gif-grid-size", 10);
+        this.maxGifGridSize = gifGridSize(config);
         this.maxImageGridSize = config.getInt("quality.max-image-grid-size", 16);
+        this.maxMapFramesPerChunk = Math.max(1, config.getInt("rate-limits.max-map-frames-per-chunk", DEFAULT_CHUNK_FRAME_LIMIT));
 
         this.maxFileSizeMb = config.getInt("downloads.max-file-size-mb", 50);
         this.connectTimeoutSeconds = config.getInt("downloads.connect-timeout-seconds", 10);

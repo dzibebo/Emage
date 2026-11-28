@@ -1004,6 +1004,15 @@ class FullChainSimulationTest {
     }
 
     @Test
+    void aDenseFiveByFiveGifKeepsPaceOnAConnectionWithRoomForItsFrames() throws Exception {
+        ClusterResult result = runGifCluster(1, 25, 128, 12, 20_000_000, 0.025, 20, 3400, 16 * 1024 * 1024);
+        System.out.printf("5x5 dense GIF on 20 MB/s: %.1f frames/s, added ping p95 %.0f ms, max %.0f ms%n",
+                result.averageFps(), result.p95() * 1000, result.maxDelay() * 1000);
+        assertTrue(result.averageFps() >= 18, "a 20 fps GIF with room on the connection: " + result.averageFps());
+        assertTrue(result.p95() < 0.04, "added ping while playing the GIF: " + result.p95());
+    }
+
+    @Test
     void bundlingFramesThatFitReducesTheMosaicWithoutRaisingThePing() throws Exception {
         int[][] specs = {{4, 36, 128, 12}};
         int idBase = 3300;

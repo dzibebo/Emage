@@ -28,6 +28,7 @@ import java.util.concurrent.Executors;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class AnimationDistributionTest {
@@ -191,6 +192,10 @@ class AnimationDistributionTest {
     private long now = 1_000_000L;
 
     private SyncGroup buildGroup(int groupId, int maps, int frames, int deltaSize, boolean motion) throws Exception {
+        return buildGroup(groupId, maps, frames, deltaSize, motion, Integer.MAX_VALUE);
+    }
+
+    private SyncGroup buildGroup(int groupId, int maps, int frames, int deltaSize, boolean motion, int gifLimit) throws Exception {
         FlatFileStorage storage = new FlatFileStorage(new File(dir, "g" + groupId), executor);
         for (int frame = 0; frame < frames; frame++) {
             Map<Integer, MapFrameUpdate> updates = new HashMap<>();
@@ -210,7 +215,7 @@ class AnimationDistributionTest {
         List<FrameNode> nodes = new CopyOnWriteArrayList<>();
         for (int m = 0; m < maps; m++) nodes.add(new FrameNode(m, UUID.randomUUID(), worldId, 0, 0, m, 64, 0, MAP_A + m, null));
         MapMetadata meta = new MapMetadata(groupId, UUID.randomUUID(), "http://example/x.gif", maps, 1, frames, 50);
-        return new SyncGroup(meta, nodes, storage, cache, executor, null, 96.0);
+        return new SyncGroup(meta, nodes, storage, cache, executor, null, 96.0, gifLimit);
     }
 
     @BeforeEach
@@ -241,6 +246,23 @@ class AnimationDistributionTest {
             byte[] actual = sink.client.get(MAP_A + m);
             assertTrue(expected != null && actual != null, "map " + m + " was never delivered");
             assertArrayEquals(expected, actual, "the client's picture of map " + m + " differs from the server's");
+        }
+    }
+
+    @Test
+    void oversizedAnimationsAndSingleFrameGifsOnlySendTheFirstPicture() throws Exception {
+        for (int frameCount : new int[] {1, FRAMES}) {
+            group.cleanup();
+            group = buildGroup(10 + frameCount, 6, frameCount, 40, true, 5);
+            ClientSink sink = new ClientSink();
+            group.setViewerStateForTesting(viewer, true, true);
+            run(sink, 35);
+
+            assertFalse(group.isAnimatedPicture());
+            assertEquals(6, sink.client.size());
+            int initialUpdates = sink.updates;
+            run(sink, 35);
+            assertEquals(initialUpdates, sink.updates);
         }
     }
 

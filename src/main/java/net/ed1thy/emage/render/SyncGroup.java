@@ -150,13 +150,22 @@ public class SyncGroup {
                      @NotNull FlatFileStorage flatFileStorage, @NotNull Cache<Long, MapFrameUpdate> frameCache,
                      @NotNull ExecutorService vtExecutor, @Nullable Map<Integer, MapFrameUpdate> preloadedBaseFrames,
                      double viewDistance) {
+        this(metadata, nodes, flatFileStorage, frameCache, vtExecutor, preloadedBaseFrames, viewDistance, Integer.MAX_VALUE);
+    }
+
+    public SyncGroup(@NotNull MapMetadata metadata, @NotNull List<FrameNode> nodes,
+                     @NotNull FlatFileStorage flatFileStorage, @NotNull Cache<Long, MapFrameUpdate> frameCache,
+                     @NotNull ExecutorService vtExecutor, @Nullable Map<Integer, MapFrameUpdate> preloadedBaseFrames,
+                     double viewDistance, int maxGifGridSize) {
         this.metadata = metadata;
         this.nodes = nodes;
         this.flatFileStorage = flatFileStorage;
         this.frameCache = frameCache;
         this.vtExecutor = vtExecutor;
         this.baseViewDistance = viewDistance > 0 ? viewDistance : 96.0;
-        this.animated = metadata.isAnimated();
+        boolean oversizedAnimation = metadata.isAnimated() && metadata.exceedsGridSize(maxGifGridSize);
+        this.animated = metadata.isAnimated() && !oversizedAnimation;
+        if (oversizedAnimation) this.staticReason = "exceeds the animation grid limit";
         setViewDistance(this.baseViewDistance);
 
         for (FrameNode n : nodes) ownedMapIds.add(n.getMapID());
@@ -170,7 +179,7 @@ public class SyncGroup {
         }
 
         this.frameDelays = new int[] { metadata.delayMs() };
-        CompletableFuture.runAsync(this::loadAnimationInfo, vtExecutor);
+        if (animated) CompletableFuture.runAsync(this::loadAnimationInfo, vtExecutor);
 
         if (!nodes.isEmpty()) {
             this.world = resolveWorld(nodes.get(0).getWorldUUID());

@@ -171,7 +171,8 @@ public class PersistenceListener implements Listener {
 
             SyncGroup group = renderManager.getSyncGroup(groupId);
             if (group == null) {
-                group = new SyncGroup(meta, new CopyOnWriteArrayList<>(groupNodes), flatFileStorage, renderManager.getGlobalFrameCache(), vtExecutor, null, renderManager.getViewDistance());
+                group = new SyncGroup(meta, new CopyOnWriteArrayList<>(groupNodes), flatFileStorage, renderManager.getGlobalFrameCache(),
+                        vtExecutor, null, renderManager.getViewDistance(), configManager.maxGifGridSize);
                 renderManager.registerSyncGroup(groupId, group);
                 touchedGroups.add(group);
             } else {

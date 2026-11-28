@@ -36,8 +36,8 @@ every player is sent exactly the map data they need, never faster than their con
 - Every player has their own sender that keeps a tiny ping packet running through the same connection while pictures are
   transferred and slows down as soon as Emage's own traffic makes that player wait (`performance.target-queue-delay-ms`).
   The default target is 20 ms, short random spikes (VPN, far-away players) are filtered out, and the speed follows the
-  player's real connection up to 64 MB/s (`performance.max-bytes-per-second-per-player`), so a fast connection gets big GIFs
-  at full speed and a slow or distant one gets what fits without its ping going up. The whole server is capped too
+  player's real connection up to 16 MiB/s by default (`performance.max-bytes-per-second-per-player`), so a fast connection gets GIFs
+  at full speed when its connection has enough capacity. The whole server is capped too
   (`performance.max-total-bytes-per-second`).
 - Still pictures are sent on demand: nearest and most-looked-at maps first.
 - A GIF is not a video stream with a fixed schedule. The server keeps the current state of every GIF and sends each player only
@@ -54,7 +54,7 @@ every player is sent exactly the map data they need, never faster than their con
   nearest frame of the picture) and look towards them; farther GIFs update less often. Far away they show a still frame at no cost.
 - A player's game rebuilds a whole map texture on every map update, so it can only digest a limited number of updates per
   second. When the visible GIFs together need more than the player's budget (`performance.max-bytes-per-second-per-player`,
-  64 MB/s by default), Emage animates the GIF the player is looking at and the cheapest ones, and pauses the rest on their
+  16 MiB/s by default), Emage animates the GIF the player is looking at and the cheapest ones, and pauses the rest on their
   current frame, instead of making all of them stutter and raising the ping (`performance.limit-animated-gifs`). `/emage debug`
   shows how many GIFs animate for each player and which ones are paused.
 - A GIF in which no frame changes is treated as a still picture, exactly like a PNG/JPG.
@@ -75,7 +75,9 @@ and compressed again, which costs a lot of CPU when many maps are streamed. Emag
 `performance.max-total-bytes-per-second` at what your backend-to-proxy link and the proxy's CPU can carry.
 
 `/emage debug` shows per player the send rate, queue and measured delay, and per GIF how many players it is being played for.
-Pictures up to 16x16 and new GIFs up to 10x10 are allowed (`quality.max-image-grid-size`, `quality.max-gif-grid-size`); GIFs that already exist are not affected.
+Pictures use `quality.max-image-grid-size` (16×16 by default). Animated GIFs are limited to 5×5. Existing GIFs above that limit show their first frame, and single-frame GIFs are treated as pictures.
+
+Each chunk accepts up to 256 Emage item frames by default (`rate-limits.max-map-frames-per-chunk`). An art spanning chunks counts its own frames in each chunk.
 The first start of a new version raises old default values in `config.yml` (`config-version: 5`) and keeps anything you changed.
 
 ## Building
