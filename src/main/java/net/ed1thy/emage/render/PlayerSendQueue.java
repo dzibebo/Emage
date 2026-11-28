@@ -36,10 +36,10 @@ final class PlayerSendQueue {
     private static final int MIN_BAND_BYTES = 1536;
     private static final double INITIAL_RATE = 16_384;
     private static final double STILL_LOOKAHEAD_SECONDS = 0.35;
-    private static final double BUNDLE_SECONDS = 0.045;
+    private static final double BUNDLE_SECONDS = BURST_SECONDS;
     private static final int MIN_BUNDLE_BYTES = 49_152;
-    private static final int MAX_BUNDLE_BYTES = 3_000_000;
-    private static final int MAX_BUNDLE_PACKETS = 1500;
+    private static final int MAX_BUNDLE_BYTES = 768 * 1024;
+    private static final int MAX_BUNDLE_PACKETS = 256;
 
     /** Whether the packets of one GIF frame may be written as a protocol bundle (the client then shows the whole frame at once). */
     static volatile boolean bundlesEnabled = true;
@@ -74,7 +74,6 @@ final class PlayerSendQueue {
 
     private final RateController controller;
     private double tokens;
-    private double burstCap = MAP_PACKET_BYTES;
     private long lastRefill;
     private long lastSendNanos;
     private long lastLimitedNanos;
@@ -192,33 +191,26 @@ final class PlayerSendQueue {
     }
 
     /**
-     * Queues the packets of one GIF frame as bundles that are written together, so the client applies each of them in one
-     * game tick. A frame that is bigger than {@link #bundleLimitBytes()} becomes several bundles in the given order.
+     * Queues one complete frame as a bundle when it fits the current budget.
      * Like {@link #add} it takes its own reference of every buffer.
      */
     boolean addBundle(@NotNull java.util.List<DeltaFrame> parts, int tier) {
         if (closed) return false;
         int limit = bundleLimitBytes();
-        if (limit == 0 || parts.size() < 2) {
+        long bytes = 0;
+        for (DeltaFrame part : parts) {
+            ByteBuf buf = part.packetBuf();
+            if (buf != null && buf.refCnt() > 0) bytes += buf.readableBytes() + 16;
+        }
+        if (parts.size() < 2 || parts.size() > MAX_BUNDLE_PACKETS || bytes > limit) {
             for (DeltaFrame part : parts) {
                 if (!add(part, tier)) return false;
             }
             return true;
         }
         int id = nextBundleId();
-        long bytes = 0;
-        int count = 0;
         for (DeltaFrame part : parts) {
-            ByteBuf buf = part.packetBuf();
-            int n = buf == null || buf.refCnt() <= 0 ? 0 : buf.readableBytes();
-            if (count > 0 && (bytes + n > limit || count >= MAX_BUNDLE_PACKETS)) {
-                id = nextBundleId();
-                bytes = 0;
-                count = 0;
-            }
-            if (!add(new DeltaFrame(part.frameIndex(), part.mapId(), buf, id), tier)) return false;
-            bytes += n;
-            count++;
+            if (!add(new DeltaFrame(part.frameIndex(), part.mapId(), part.packetBuf(), id), tier)) return false;
         }
         return true;
     }
@@ -435,11 +427,6 @@ final class PlayerSendQueue {
         lastRefill = now;
         if (dt < 0) dt = 0;
         if (dt > 0.25) dt = 0.25;
-        double rate = controller.rate();
-        double burst = Math.max(rate * BURST_SECONDS, Math.min(MAP_PACKET_BYTES * 2.0, maxPacketBytes() * 2.0));
-        tokens = Math.min(tokens + rate * dt, burst);
-        burstCap = burst;
-
         if (outstandingProbe != -1) {
             controller.onProbeInFlight(now, now - probeSentNanos);
         }
@@ -449,6 +436,10 @@ final class PlayerSendQueue {
         if (!isEmpty() && now - lastSendNanos > IDLE_RESTART_NANOS && cleanPhase == 0) {
             controller.restartSlowStart();
         }
+
+        double rate = controller.rate();
+        double burstCap = Math.max(rate * BURST_SECONDS, Math.min(MAP_PACKET_BYTES * 2.0, maxPacketBytes() * 2.0));
+        tokens = Math.min(tokens + rate * dt, burstCap);
 
         flushBytes = 0;
         if (!probeChecked) serviceProbe(transport, now);
@@ -520,16 +511,16 @@ final class PlayerSendQueue {
                         members++;
                     }
                     int bundleLimit = bundleLimitBytes();
-                    if (bundleLimit == 0 || wanted - 16L * members > bundleLimit) {
+                    if (bundleLimit == 0 || wanted > bundleLimit || wanted > cap) {
                         // The rate or setting can change while a frame waits in the queue.
                         unpackedBundle[t] = head.bundle();
                         writeAsBundle = false;
-                    } else if (members >= 2 && tokens < Math.min(wanted, burstCap * 0.9)) {
+                    } else if (members >= 2 && tokens < wanted) {
                         lastLimitedNanos = now;
                         break outer;
                     }
                     long inFlight = pending + sentBytes;
-                    if (writeAsBundle && members >= 2 && inFlight + wanted > cap && inFlight > cap * 0.2) {
+                    if (writeAsBundle && members >= 2 && inFlight + wanted > cap) {
                         break outer;
                     }
                 }

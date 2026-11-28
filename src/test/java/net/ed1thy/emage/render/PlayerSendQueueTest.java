@@ -247,7 +247,7 @@ class PlayerSendQueueTest {
     }
 
     @Test
-    void aFrameBiggerThanWhatTheConnectionTakesAtOnceBecomesSeveralBundlesInOrder() {
+    void aFrameBiggerThanTheBundleBudgetIsSentPlainlyInOrder() {
         PlayerSendQueue queue = newFastQueue();
         int limit = queue.bundleLimitBytes();
         assertTrue(limit >= 49_152, "a fast connection must be allowed to bundle: " + limit);
@@ -258,15 +258,10 @@ class PlayerSendQueueTest {
         BundlingTransport transport = new BundlingTransport();
         drain(queue, transport);
 
-        assertTrue(transport.bundles.size() >= 2, "a 640 KB frame must be cut into several bundles for a limit of " + limit + " bytes");
-        List<Integer> all = new ArrayList<>();
-        for (List<Integer> bundle : transport.bundles) {
-            assertTrue(bundle.size() * 16_000L <= limit + 16_000L, "a bundle is bigger than the limit");
-            all.addAll(bundle);
-        }
+        assertTrue(transport.bundles.isEmpty(), "a large frame must not be split into multiple bundles");
         List<Integer> expected = new ArrayList<>();
         for (int i = 1; i <= 40; i++) expected.add(i);
-        assertEquals(expected, all, "the maps must keep their order across the bundles");
+        assertEquals(expected, transport.plain);
         for (DeltaFrame part : parts) assertEquals(1, part.packetBuf().refCnt());
     }
 
