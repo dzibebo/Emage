@@ -948,19 +948,17 @@ public class SyncGroup {
                         total += pending.bytes;
                     }
                 }
-                if (total <= allowance) {
-                    for (Pending pending : ordered) {
-                        long bytes = sendCanvasMap(uuid, current, pending, seqs, sentMaps, sink);
-                        if (bytes <= 0) {
-                            spent -= bytes;
-                            charge -= bytes;
-                            break;
-                        }
+                // a frame that the connection can take in one bundle goes into the queue whole even when the queue is a little over
+                // its usual size: a frame that arrives in pieces is a mosaic of two frames for as long as the pieces take
+                long wholeLimit = Math.max(allowance, sink.bundleLimitBytes(uuid));
+                if (total <= wholeLimit) {
+                    long bytes = sendCanvasBundle(uuid, current, ordered, seqs, sentMaps, sink);
+                    if (bytes > 0) {
                         spent += bytes;
                         charge += bytes;
-                        packets += pending.rects.length;
+                        for (Pending pending : ordered) packets += pending.rects.length;
+                        if (diffs != null) recordFrame(uuid, 0L);
                     }
-                    if (diffs != null && packets > 0) recordFrame(uuid, 0L);
                 } else if (total > SMALL_BATCH_BYTES && !claimBurst(uuid)) {
                     // another big frame is still on its way to this player: wait for it instead of starting a second half-sent one
                 } else {
@@ -1051,24 +1049,27 @@ public class SyncGroup {
     private long[] drainBatch(UUID uuid, java.util.concurrent.ConcurrentLinkedDeque<BatchItem> batch, Set<Integer> sentMaps,
                               FrameSink sink, long allowance) {
         long spent = 0;
-        long packets = 0;
+        List<BatchItem> chunk = new ArrayList<>();
         while (true) {
-            if (packets > 0 && spent >= allowance) break;
+            if (!chunk.isEmpty() && spent >= allowance) break;
             BatchItem item = batch.pollFirst();
             if (item == null) break;
             if (item.buf().refCnt() <= 0) continue;
-            MapFrameUpdate update = new MapFrameUpdate(new DeltaFrame[]{new DeltaFrame(1, item.mapId(), item.buf())});
-            boolean queued = sink.enqueueUpdate(uuid, update, PlayerSendQueue.TIER_ANIMATION);
-            if (!queued) {
-                batch.addFirst(item);
-                break;
-            }
-            update.freeMemory();
-            sentMaps.add(item.mapId());
+            chunk.add(item);
             spent += item.bytes();
-            packets++;
         }
-        return new long[]{spent, packets};
+        if (chunk.isEmpty()) return new long[]{0, 0};
+
+        List<DeltaFrame> frames = new ArrayList<>(chunk.size());
+        for (BatchItem item : chunk) frames.add(new DeltaFrame(1, item.mapId(), item.buf()));
+        boolean queued = sink.enqueueBundle(uuid, frames, PlayerSendQueue.TIER_ANIMATION);
+        if (!queued) {
+            for (int i = chunk.size() - 1; i >= 0; i--) batch.addFirst(chunk.get(i));
+            return new long[]{0, 0};
+        }
+        for (DeltaFrame frame : frames) frame.freeMemory();
+        for (BatchItem item : chunk) sentMaps.add(item.mapId());
+        return new long[]{spent, chunk.size()};
     }
 
     private void releaseBatch(UUID uuid) {
@@ -1096,23 +1097,42 @@ public class SyncGroup {
         }
     }
 
-    /** @return the bytes queued, or minus that when only some of the map's rectangles could be queued (the map then stays pending) */
-    private long sendCanvasMap(UUID uuid, AnimationCanvas current, Pending pending, int[] seqs,
-                               Set<Integer> sentMaps, FrameSink sink) {
+    /**
+     * Queues every rectangle of the given maps as one bundle (the client then applies the whole GIF frame in a single tick; a
+     * frame bigger than the connection takes at once is cut into several bundles in map order).
+     *
+     * @return the bytes queued, or 0 when nothing could be queued (nothing is marked as sent then)
+     */
+    private long sendCanvasBundle(UUID uuid, AnimationCanvas current, List<Pending> pendings, int[] seqs,
+                                  Set<Integer> sentMaps, FrameSink sink) {
         int[] ids = canvasMapIds;
-        if (pending.index >= ids.length) return 0;
-        int mapId = ids[pending.index];
+        List<Pending> inOrder = new ArrayList<>(pendings);
+        inOrder.sort(Comparator.comparingInt(pending -> pending.index));
+        List<DeltaFrame> frames = new ArrayList<>();
+        List<Pending> used = new ArrayList<>();
         long bytes = 0;
-        for (int[] rect : pending.rects) {
-            io.netty.buffer.ByteBuf buf = current.buildPacket(pending.index, mapId, rect);
-            MapFrameUpdate update = new MapFrameUpdate(new DeltaFrame[]{new DeltaFrame(1, mapId, buf)});
-            boolean queued = sink.enqueueUpdate(uuid, update, PlayerSendQueue.TIER_ANIMATION);
-            update.freeMemory();
-            if (!queued) return -bytes;
-            bytes += AnimationCanvas.packetBytes(rect);
+        for (Pending pending : inOrder) {
+            if (pending.index >= ids.length) continue;
+            int mapId = ids[pending.index];
+            for (int[] rect : pending.rects) {
+                frames.add(new DeltaFrame(1, mapId, current.buildPacket(pending.index, mapId, rect)));
+                bytes += AnimationCanvas.packetBytes(rect);
+            }
+            used.add(pending);
         }
-        seqs[pending.index] = current.seq();
-        sentMaps.add(mapId);
+        if (frames.isEmpty()) return 0;
+        boolean queued;
+        try {
+            queued = sink.enqueueBundle(uuid, frames, PlayerSendQueue.TIER_ANIMATION);
+        } finally {
+            for (DeltaFrame frame : frames) frame.freeMemory();
+        }
+        if (!queued) return 0;
+        int seq = current.seq();
+        for (Pending pending : used) {
+            seqs[pending.index] = seq;
+            sentMaps.add(ids[pending.index]);
+        }
         return bytes;
     }
 

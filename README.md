@@ -25,6 +25,7 @@ To display an image, place Item Frames on a wall in a rectangular grid. Look at 
 | `/emage remove`                            | Remove the grid and its files. (Requires creator or `emage.admin` permission) |
 | `/emage refresh`                           | Send again every picture and GIF around you (fixes a picture that did not load or looks glitchy; 15 s cooldown). |
 | `/emage reload`                            | Reload the configuration.                              |
+| `/emage bundles [on\|off]`                | Show or switch live whether the maps of one GIF frame are sent as one protocol bundle (the client then shows the frame at once; `emage.admin`). |
 | `/emage fliptest [metadata\|equipment] [index]` | Experiment (`emage.admin`): shows a red/white test pattern in the item frame you look at for 3 seconds, to check how a client switches a frame's map. |
 | `/emage debug`                             | Show the plugin version, limits, every player's send rate / queue / measured ping, and every animated GIF with who watches it. The full report with every detail is also saved to `plugins/Emage/debug/report-<time>.txt` (`emage.admin`). |
 
@@ -44,6 +45,9 @@ every player is sent exactly the map data they need, never faster than their con
   second, but always up-to-date ones; nothing ever has to wait for the loop to start over.
 - A GIF is sent as what really changed: the bounding box of the changes in a map is often several times bigger than the
   changed pixels themselves, so when that saves at least 30% the update goes out as a few small rectangles instead of one big one.
+- All the maps of one GIF frame are sent as one protocol bundle (clients 1.19.4+): the game applies a bundle in a single tick, so
+  the frame appears at once instead of map by map. A frame is cut into several bundles only when it is bigger than the connection
+  takes in about 45 ms; clients that cannot take bundles and slow connections get the maps one by one (`performance.bundle-gif-frames`).
 - A big GIF frame is sent as one quick burst and then stays whole until its next turn: only one big frame at a time is on its
   way to a player, so a big GIF is never a slow patchwork of two moments, and a paused GIF never stays half updated.
 - GIFs animate for players who are close (`performance.animated-view-distance-blocks`, 48 blocks by default, measured to the

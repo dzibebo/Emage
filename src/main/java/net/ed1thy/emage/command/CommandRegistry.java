@@ -168,6 +168,19 @@ public class CommandRegistry {
                 })
         );
 
+        commandManager.command(builder.literal("bundles")
+                .permission("emage.admin")
+                .optional("state", StringParser.stringParser())
+                .handler(ctx -> {
+                    String state = ctx.getOrDefault("state", "");
+                    if (state.equalsIgnoreCase("on")) renderManager.setBundlingEnabled(true);
+                    else if (state.equalsIgnoreCase("off")) renderManager.setBundlingEnabled(false);
+                    ctx.sender().getSender().sendMessage(net.kyori.adventure.text.Component.text(
+                            "Emage: кадры GIF одним пакетом (bundle): " + (renderManager.isBundlingEnabled() ? "ВКЛЮЧЕНЫ" : "выключены")
+                                    + ". /emage bundles on или /emage bundles off переключает сразу (до перезапуска; навсегда: performance.bundle-gif-frames в config.yml)"));
+                })
+        );
+
         commandManager.command(builder.literal("fliptest")
                 .permission("emage.admin")
                 .optional("method", StringParser.stringParser())

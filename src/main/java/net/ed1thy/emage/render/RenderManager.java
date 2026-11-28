@@ -76,6 +76,7 @@ public class RenderManager implements FrameSink {
         this.admissionEnabled = configManager.limitAnimatedGifs;
         SyncGroup.scatterOrder = configManager.scatterMapUpdates;
         MapRects.enabled = configManager.sparseGifUpdates;
+        PlayerSendQueue.bundlesEnabled = configManager.bundleGifFrames;
         this.viewDistance = configManager.viewDistanceBlocks > 0 ? (double) configManager.viewDistanceBlocks : 96.0;
         this.animatedViewDistance = configManager.animatedViewDistanceBlocks;
         this.tuning = new PlayerSendQueue.Tuning(
@@ -300,6 +301,20 @@ public class RenderManager implements FrameSink {
     }
 
     @Override
+    public long bundleLimitBytes(@NotNull UUID uuid) {
+        User user = chunkViewerTracker.getUser(uuid);
+        PlayerSendQueue queue = user == null ? null : userPacketQueues.get(user);
+        return queue == null || queue.isClosed() ? 0 : queue.bundleLimitBytes();
+    }
+
+    @Override
+    public boolean enqueueBundle(@NotNull UUID uuid, @NotNull List<DeltaFrame> parts, int tier) {
+        User user = chunkViewerTracker.getUser(uuid);
+        if (user == null) return false;
+        return userPacketQueues.computeIfAbsent(user, k -> new PlayerSendQueue(tuning)).addBundle(parts, tier);
+    }
+
+    @Override
     public boolean enqueueUpdate(@NotNull UUID uuid, @NotNull MapFrameUpdate update, int tier) {
         boolean all = true;
         for (DeltaFrame part : update.parts()) {
@@ -489,6 +504,14 @@ public class RenderManager implements FrameSink {
         } finally {
             renderLock.unlock();
         }
+    }
+
+    public boolean isBundlingEnabled() {
+        return PlayerSendQueue.bundlesEnabled;
+    }
+
+    public void setBundlingEnabled(boolean enabled) {
+        PlayerSendQueue.bundlesEnabled = enabled;
     }
 
     public void refreshPlayer(@NotNull UUID uuid) {

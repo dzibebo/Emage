@@ -42,6 +42,10 @@ performance:
   # (default) Emage sends just the changed areas as a few small rectangles when that saves at least 30% of the traffic, so
   # the same connection carries several times more GIF frames. Set to false to always send the one big bounding box.
   sparse-gif-updates: true
+  # With true (default) all the maps of one GIF frame are sent as one protocol bundle (Minecraft 1.19.4+ clients): the game
+  # applies the whole bundle in a single tick, so a GIF frame appears at once instead of map by map. Clients that cannot
+  # take bundles, and connections that are too slow for it, get the maps one by one as before. /emage bundles on|off switches it live.
+  bundle-gif-frames: true
   # Set to false to rely only on the network buffer fill level (for clients/proxies that mishandle ping packets).
   latency-probe: true
 

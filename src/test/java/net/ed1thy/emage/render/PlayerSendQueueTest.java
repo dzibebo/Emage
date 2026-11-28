@@ -170,4 +170,157 @@ class PlayerSendQueueTest {
         }
         assertEquals(0, queue.size());
     }
+
+    private static PlayerSendQueue newFastQueue() {
+        return new PlayerSendQueue(new PlayerSendQueue.Tuning(8_000_000, 16_777_216, 98_304, 20, false));
+    }
+
+    private static final class BundlingTransport implements Transport {
+        final List<List<Integer>> bundles = new ArrayList<>();
+        final List<Integer> plain = new ArrayList<>();
+        boolean acceptBundles = true;
+
+        @Override
+        public boolean isWritable() {
+            return true;
+        }
+
+        @Override
+        public long pendingBytes() {
+            return 0;
+        }
+
+        @Override
+        public boolean write(DeltaFrame source) {
+            plain.add(source.mapId());
+            return true;
+        }
+
+        @Override
+        public boolean writeBundle(List<DeltaFrame> frames) {
+            if (!acceptBundles) return false;
+            List<Integer> maps = new ArrayList<>();
+            for (DeltaFrame frame : frames) maps.add(frame.mapId());
+            bundles.add(maps);
+            return true;
+        }
+
+        @Override
+        public void flush() {
+        }
+
+        @Override
+        public boolean supportsProbe() {
+            return false;
+        }
+
+        @Override
+        public boolean sendProbe(int id) {
+            return false;
+        }
+    }
+
+    private static void drain(PlayerSendQueue queue, Transport transport) {
+        SendBudget budget = new SendBudget(200_000_000);
+        long now = 10_000_000_000L;
+        for (int i = 0; i < 400 && !queue.isEmpty(); i++) {
+            now += 20_000_000L;
+            budget.refill(now);
+            queue.flush(transport, budget, now);
+        }
+    }
+
+    @Test
+    void theMapsOfOneFrameAreWrittenTogetherInOrderAndEveryReferenceComesBack() {
+        PlayerSendQueue queue = newFastQueue();
+        List<DeltaFrame> parts = new ArrayList<>();
+        for (int i = 1; i <= 6; i++) parts.add(part(i, 4_000));
+        assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
+        assertEquals(6, queue.size());
+
+        BundlingTransport transport = new BundlingTransport();
+        drain(queue, transport);
+
+        assertEquals(List.of(List.of(1, 2, 3, 4, 5, 6)), transport.bundles, "one bundle with every map of the frame, in order");
+        assertTrue(transport.plain.isEmpty());
+        for (DeltaFrame part : parts) assertEquals(1, part.packetBuf().refCnt(), "map " + part.mapId() + " kept a reference");
+    }
+
+    @Test
+    void aFrameBiggerThanWhatTheConnectionTakesAtOnceBecomesSeveralBundlesInOrder() {
+        PlayerSendQueue queue = newFastQueue();
+        int limit = queue.bundleLimitBytes();
+        assertTrue(limit >= 49_152, "a fast connection must be allowed to bundle: " + limit);
+        List<DeltaFrame> parts = new ArrayList<>();
+        for (int i = 1; i <= 40; i++) parts.add(part(i, 16_000));
+        assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
+
+        BundlingTransport transport = new BundlingTransport();
+        drain(queue, transport);
+
+        assertTrue(transport.bundles.size() >= 2, "a 640 KB frame must be cut into several bundles for a limit of " + limit + " bytes");
+        List<Integer> all = new ArrayList<>();
+        for (List<Integer> bundle : transport.bundles) {
+            assertTrue(bundle.size() * 16_000L <= limit + 16_000L, "a bundle is bigger than the limit");
+            all.addAll(bundle);
+        }
+        List<Integer> expected = new ArrayList<>();
+        for (int i = 1; i <= 40; i++) expected.add(i);
+        assertEquals(expected, all, "the maps must keep their order across the bundles");
+        for (DeltaFrame part : parts) assertEquals(1, part.packetBuf().refCnt());
+    }
+
+    @Test
+    void aClientThatCannotTakeBundlesGetsTheSamePacketsOneByOne() {
+        PlayerSendQueue queue = newFastQueue();
+        List<DeltaFrame> parts = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) parts.add(part(i, 4_000));
+        assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
+
+        BundlingTransport transport = new BundlingTransport();
+        transport.acceptBundles = false;
+        drain(queue, transport);
+
+        assertEquals(List.of(1, 2, 3, 4, 5), transport.plain);
+        assertTrue(transport.bundles.isEmpty());
+        for (DeltaFrame part : parts) assertEquals(1, part.packetBuf().refCnt());
+    }
+
+    @Test
+    void purgingOneMapOfAQueuedBundleKeepsTheRestTogether() {
+        PlayerSendQueue queue = newFastQueue();
+        List<DeltaFrame> parts = new ArrayList<>();
+        for (int i = 1; i <= 5; i++) parts.add(part(i, 4_000));
+        assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
+
+        queue.purge(Set.of(3));
+        BundlingTransport transport = new BundlingTransport();
+        drain(queue, transport);
+
+        assertEquals(List.of(List.of(1, 2, 4, 5)), transport.bundles);
+        for (DeltaFrame part : parts) assertEquals(1, part.packetBuf().refCnt());
+    }
+
+    @Test
+    void aSingleMapOrSwitchedOffBundlingIsSentPlainly() {
+        PlayerSendQueue queue = newFastQueue();
+        DeltaFrame alone = part(9, 4_000);
+        assertTrue(queue.addBundle(List.of(alone), PlayerSendQueue.TIER_ANIMATION));
+        BundlingTransport transport = new BundlingTransport();
+        drain(queue, transport);
+        assertEquals(List.of(9), transport.plain);
+        assertTrue(transport.bundles.isEmpty());
+
+        PlayerSendQueue.bundlesEnabled = false;
+        try {
+            List<DeltaFrame> parts = List.of(part(1, 4_000), part(2, 4_000), part(3, 4_000));
+            assertTrue(queue.addBundle(parts, PlayerSendQueue.TIER_ANIMATION));
+            BundlingTransport plain = new BundlingTransport();
+            drain(queue, plain);
+            assertEquals(List.of(1, 2, 3), plain.plain);
+            assertTrue(plain.bundles.isEmpty(), "with bundling switched off nothing may be bundled");
+        } finally {
+            PlayerSendQueue.bundlesEnabled = true;
+        }
+    }
 }

@@ -36,6 +36,13 @@ final class PlayerSendQueue {
     private static final int MIN_BAND_BYTES = 1536;
     private static final double INITIAL_RATE = 16_384;
     private static final double STILL_LOOKAHEAD_SECONDS = 0.35;
+    private static final double BUNDLE_SECONDS = 0.045;
+    private static final int MIN_BUNDLE_BYTES = 49_152;
+    private static final int MAX_BUNDLE_BYTES = 3_000_000;
+    private static final int MAX_BUNDLE_PACKETS = 1500;
+
+    /** Whether the packets of one GIF frame may be written as a protocol bundle (the client then shows the whole frame at once). */
+    static volatile boolean bundlesEnabled = true;
     private static final double OPTIMISTIC_CAPACITY = 4_194_304;
 
     private static final long PROBE_INTERVAL_NANOS = 100_000_000L;
@@ -66,6 +73,7 @@ final class PlayerSendQueue {
 
     private final RateController controller;
     private double tokens;
+    private double burstCap = MAP_PACKET_BYTES;
     private long lastRefill;
     private long lastSendNanos;
     private long lastLimitedNanos;
@@ -99,6 +107,11 @@ final class PlayerSendQueue {
     private double sentRateEwma;
     private volatile long lastPendingSeen;
     private volatile boolean lastWritableSeen = true;
+    private final java.util.concurrent.atomic.AtomicInteger bundleCounter = new java.util.concurrent.atomic.AtomicInteger();
+    private long bundlesWritten;
+    private long bundlePacketsWritten;
+    private long bundleBytesWritten;
+    private long bundlesRefused;
 
     PlayerSendQueue(@NotNull Tuning tuning) {
         for (int i = 0; i < TIERS; i++) {
@@ -149,7 +162,7 @@ final class PlayerSendQueue {
                 if (bands != null && bands.size() > 1) {
                     int bandTier = Math.max(0, Math.min(TIERS - 1, tier));
                     for (ByteBuf band : bands) {
-                        tiers[bandTier].add(new DeltaFrame(source.frameIndex(), source.mapId(), band));
+                        tiers[bandTier].add(new DeltaFrame(source.frameIndex(), source.mapId(), band, source.bundle()));
                         size.incrementAndGet();
                         tierBytes.addAndGet(bandTier, band.readableBytes());
                     }
@@ -165,6 +178,54 @@ final class PlayerSendQueue {
         size.incrementAndGet();
         tierBytes.addAndGet(t, bytes);
         return true;
+    }
+
+    /** The biggest group of packets written to the connection at once: what the connection takes in about 30 ms at its current speed. */
+    int bundleLimitBytes() {
+        if (!bundlesEnabled) return 0;
+        // the speed the connection really takes (not the optimistic estimate of the start): a bundle is written at once, so on a
+        // slow connection it would be a long wait for everything else
+        double limit = controller.rate() * BUNDLE_SECONDS;
+        if (limit < MIN_BUNDLE_BYTES) return 0;
+        return (int) Math.min(MAX_BUNDLE_BYTES, limit);
+    }
+
+    /**
+     * Queues the packets of one GIF frame as bundles that are written together, so the client applies each of them in one
+     * game tick. A frame that is bigger than {@link #bundleLimitBytes()} becomes several bundles in the given order.
+     * Like {@link #add} it takes its own reference of every buffer.
+     */
+    boolean addBundle(@NotNull java.util.List<DeltaFrame> parts, int tier) {
+        if (closed) return false;
+        int limit = bundleLimitBytes();
+        if (limit == 0 || parts.size() < 2) {
+            for (DeltaFrame part : parts) {
+                if (!add(part, tier)) return false;
+            }
+            return true;
+        }
+        int id = nextBundleId();
+        long bytes = 0;
+        int count = 0;
+        for (DeltaFrame part : parts) {
+            ByteBuf buf = part.packetBuf();
+            int n = buf == null || buf.refCnt() <= 0 ? 0 : buf.readableBytes();
+            if (count > 0 && (bytes + n > limit || count >= MAX_BUNDLE_PACKETS)) {
+                id = nextBundleId();
+                bytes = 0;
+                count = 0;
+            }
+            if (!add(new DeltaFrame(part.frameIndex(), part.mapId(), buf, id), tier)) return false;
+            bytes += n;
+            count++;
+        }
+        return true;
+    }
+
+    private int nextBundleId() {
+        int id = bundleCounter.incrementAndGet();
+        if (id == 0) id = bundleCounter.incrementAndGet();
+        return id;
     }
 
     private int maxPacketBytes() {
@@ -330,6 +391,11 @@ final class PlayerSendQueue {
         lines.add(String.format("    send rate limit %.0f KB/s (allowed %.0f..%.0f KB/s)%s, actually sending ~%.0f KB/s, %d MB and %d packets sent in total",
                 controller.rate() / 1024.0, minRate / 1024.0, maxRate / 1024.0, controller.slowStart() ? ", ramping up" : "",
                 sentRateEwma / 1024.0, totalSentBytes / (1024 * 1024), totalSentPackets));
+        if (bundlesWritten > 0 || bundlesRefused > 0 || bundlesEnabled) {
+            lines.add(String.format("    GIF frames as protocol bundles (the client shows each at once): %s, %d written (%.0f packets and %.0f KB on average), %d sent plainly because this client does not take bundles, bundle size limit now %d KB",
+                    bundlesEnabled ? "on" : "OFF", bundlesWritten, bundlesWritten == 0 ? 0.0 : (double) bundlePacketsWritten / bundlesWritten,
+                    bundlesWritten == 0 ? 0.0 : bundleBytesWritten / 1024.0 / bundlesWritten, bundlesRefused, bundleLimitBytes() / 1024));
+        }
         lines.add(String.format("    waiting in the server queue: %d packets (animation %d KB, near pictures %d KB, mid %d KB, far %d KB)",
                 size.get(),
                 Math.max(0L, tierBytes.get(0)) / 1024, Math.max(0L, tierBytes.get(1)) / 1024,
@@ -371,6 +437,7 @@ final class PlayerSendQueue {
         double rate = controller.rate();
         double burst = Math.max(rate * BURST_SECONDS, Math.min(MAP_PACKET_BYTES * 2.0, maxPacketBytes() * 2.0));
         tokens = Math.min(tokens + rate * dt, burst);
+        burstCap = burst;
 
         if (outstandingProbe != -1) {
             controller.onProbeInFlight(now, now - probeSentNanos);
@@ -437,8 +504,70 @@ final class PlayerSendQueue {
                 if (!budget.available()) break outer;
                 if (sent >= MAX_PACKETS_PER_FLUSH || pending + sentBytes >= cap) break outer;
 
+                DeltaFrame head = queue.peek();
+                if (head == null) break;
+                if (head.bundle() != 0) {
+                    // a bundle is written all at once, so it waits until the budget covers it (instead of going into debt and
+                    // making a bigger burst than the sender ever makes): the connection sees the same bursts as without bundles
+                    long wanted = 0;
+                    int members = 0;
+                    for (DeltaFrame member : queue) {
+                        if (member.bundle() != head.bundle()) break;
+                        ByteBuf memberBuf = member.packetBuf();
+                        if (memberBuf != null && memberBuf.refCnt() > 0) wanted += memberBuf.readableBytes() + 16;
+                        members++;
+                    }
+                    if (members >= 2 && tokens < Math.min(wanted, burstCap * 0.9)) {
+                        lastLimitedNanos = now;
+                        break outer;
+                    }
+                    long inFlight = pending + sentBytes;
+                    if (members >= 2 && inFlight + wanted > cap && inFlight > cap * 0.2) {
+                        break outer;
+                    }
+                }
+
                 DeltaFrame source = queue.poll();
                 if (source == null) break;
+
+                if (source.bundle() != 0) {
+                    java.util.List<DeltaFrame> group = null;
+                    DeltaFrame next;
+                    while ((next = queue.peek()) != null && next.bundle() == source.bundle()) {
+                        if (group == null) {
+                            group = new java.util.ArrayList<>();
+                            group.add(source);
+                        }
+                        group.add(queue.poll());
+                    }
+                    if (group != null) {
+                        long groupBytes = 0;
+                        try {
+                            for (DeltaFrame member : group) {
+                                ByteBuf memberBuf = member.packetBuf();
+                                if (memberBuf != null && memberBuf.refCnt() > 0) groupBytes += memberBuf.readableBytes() + 16;
+                                removed(t, member);
+                            }
+                            if (transport.writeBundle(group)) {
+                                bundlesWritten++;
+                                bundlePacketsWritten += group.size();
+                                bundleBytesWritten += groupBytes;
+                            } else {
+                                bundlesRefused++;
+                                for (DeltaFrame member : group) transport.write(member);
+                            }
+                        } finally {
+                            for (DeltaFrame member : group) member.freeMemory();
+                        }
+                        tokens -= groupBytes;
+                        if (t == TIER_ANIMATION) animationSpent += groupBytes;
+                        totalSentBytes += groupBytes;
+                        budget.spend(groupBytes);
+                        sentBytes += groupBytes;
+                        sent += group.size();
+                        continue;
+                    }
+                }
 
                 int packetBytes;
                 boolean written;
