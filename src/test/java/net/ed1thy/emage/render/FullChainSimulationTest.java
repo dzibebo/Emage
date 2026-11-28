@@ -625,7 +625,7 @@ class FullChainSimulationTest {
         assertTrue(completion > 0 && completion < ideal * 2.2 + 8, "the cluster took too long to show up: " + completion);
         assertTrue(p95 < 0.4, "ping inflation in the cluster: " + p95);
         assertTrue(minimum >= average * 0.3, "some gifs were starved: " + minimum + " vs " + average);
-        assertTrue(stillGifPackets == 0, "gifs without motion must not be streamed as animations");
+        assertTrue(stillGifPackets > 0, "gifs with genuine one-pixel changes must continue to animate");
         assertTrue(averageTickMillis < 8.0, "a tick must stay cheap even with 41 pictures: " + averageTickMillis + " ms");
         queue.drain();
         for (SyncGroup group : groups) group.cleanup();
@@ -639,6 +639,7 @@ class FullChainSimulationTest {
     private boolean testSparse;
     private int testMaxRate = MAX_RATE;
     private int lastFrozenAtEnd;
+    private double lastLeastGifUpdatesPerSecond;
     private double testExtraFrom = Double.MAX_VALUE;
     private double testExtraDelay;
     private double testHiccupEvery;
@@ -807,7 +808,7 @@ class FullChainSimulationTest {
             if (testAdmission && ((int) Math.round(t / dt)) % 12 == 0) {
                 List<AdmissionControl.Candidate> candidates = new ArrayList<>();
                 for (SyncGroup group : all) {
-                    candidates.add(new AdmissionControl.Candidate(group.groupId(), group.priorityFor(viewer), group.demandBytesPerSecond(), !group.isFrozenFor(viewer)));
+                    candidates.add(group.admissionCandidate(viewer));
                 }
                 Map<Integer, Double> admitted = AdmissionControl.select(candidates, Math.min(queue.capacityEstimate(), testMaxRate));
                 lastFrozenAtEnd = 0;
@@ -848,12 +849,15 @@ class FullChainSimulationTest {
         Collections.sort(late);
         double[] result = new double[specs.length + 1];
         double warmup = 10;
+        lastLeastGifUpdatesPerSecond = Double.POSITIVE_INFINITY;
         for (int c = 0; c < specs.length; c++) {
             double total = 0;
             for (int base : classMaps.get(c)) {
                 int count = 0;
                 for (double time : link.animationTimes.getOrDefault(base, List.of())) if (time >= warmup) count++;
-                total += count / (seconds - warmup);
+                double updatesPerSecond = count / (seconds - warmup);
+                total += updatesPerSecond;
+                lastLeastGifUpdatesPerSecond = Math.min(lastLeastGifUpdatesPerSecond, updatesPerSecond);
             }
             result[c] = total / classMaps.get(c).size();
         }
@@ -1010,6 +1014,18 @@ class FullChainSimulationTest {
                 result.averageFps(), result.p95() * 1000, result.maxDelay() * 1000);
         assertTrue(result.averageFps() >= 18, "a 20 fps GIF with room on the connection: " + result.averageFps());
         assertTrue(result.p95() < 0.04, "added ping while playing the GIF: " + result.p95());
+    }
+
+    @Test
+    void severalDenseFiveByFiveGifsAllMoveOnAConstrainedLink() throws Exception {
+        testAdmission = true;
+        testMaxRate = 16 * 1024 * 1024;
+        double[] result = runMixed(new int[][]{{6, 25, 128, 12}}, 6_000_000, 0.08, 30, 3450);
+        System.out.printf("6 dense 5x5 GIFs on 6 MB/s: slowest %.2f updates/s, added ping p95 %.0f ms%n",
+                lastLeastGifUpdatesPerSecond, result[1] * 1000);
+        assertTrue(lastFrozenAtEnd == 0, "all six GIFs must receive a playback allowance");
+        assertTrue(lastLeastGifUpdatesPerSecond >= 0.15, "every visible GIF must continue updating after warmup");
+        assertTrue(result[1] < 0.12, "added ping under load: " + result[1]);
     }
 
     @Test

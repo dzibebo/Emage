@@ -145,7 +145,7 @@ public class RenderManager implements FrameSink {
                     continue;
                 }
                 byId.put(group.groupId(), group);
-                candidates.add(new AdmissionControl.Candidate(group.groupId(), group.priorityFor(uuid), group.demandBytesPerSecond(), !group.isFrozenFor(uuid)));
+                candidates.add(group.admissionCandidate(uuid));
             }
             if (candidates.isEmpty()) {
                 admissionSummary.remove(uuid);
@@ -154,16 +154,19 @@ public class RenderManager implements FrameSink {
             double budget = Math.min(queue.capacityEstimate(), tuning.maxBytesPerSecond());
             Map<Integer, Double> admitted = AdmissionControl.select(candidates, budget);
             double demand = 0;
+            int slowed = 0;
             for (AdmissionControl.Candidate candidate : candidates) {
-                if (admitted.containsKey(candidate.id())) demand += candidate.demand();
+                demand += candidate.demand();
+                Double allowance = admitted.get(candidate.id());
+                if (allowance != null && allowance < candidate.demand()) slowed++;
             }
             for (Map.Entry<Integer, SyncGroup> group : byId.entrySet()) {
                 Double allowance = admitted.get(group.getKey());
                 group.getValue().setFrozenFor(uuid, allowance == null);
                 group.getValue().setAllowanceFor(uuid, allowance == null ? 0.0 : allowance);
             }
-            admissionSummary.put(uuid, String.format("%d of %d visible GIFs animate (they need about %.1f MB/s at original speed, the budget is %.1f MB/s)",
-                    admitted.size(), candidates.size(), demand / 1048576.0, budget / 1048576.0));
+            admissionSummary.put(uuid, String.format("%d of %d visible GIFs animate (%d with reduced bandwidth; original demand %.1f MB/s, budget %.1f MB/s)",
+                    admitted.size(), candidates.size(), slowed, demand / 1048576.0, budget / 1048576.0));
         }
     }
 

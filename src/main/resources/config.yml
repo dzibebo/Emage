@@ -26,9 +26,8 @@ performance:
   # Typical choices: 20 (lowest allowed), 30 (default), 60, 100. /emage debug shows the measured values for every player.
   target-queue-delay-ms: 20
   # A player's game can only process a limited number of map updates per second (every map update makes it rebuild the
-  # whole map texture). When the visible GIFs together need more than the player's budget, Emage animates the ones the
-  # player is looking at and the cheapest ones, and pauses the rest on their current frame, instead of making all of
-  # them stutter and raising the ping. Set to false to let every visible GIF compete for the bandwidth.
+  # whole map texture). When the visible GIFs need more than the player's budget, Emage prioritizes the ones the
+  # player is looking at and the cheapest ones. Other visible GIFs up to 5x5 share bandwidth at a reduced frame rate.
   limit-animated-gifs: true
   # A big GIF frame cannot reach the player instantly, so its maps change one after another. With true (default) they
   # change in a scattered order across the whole picture, which looks like a soft fade; with false they change from the

@@ -13,7 +13,9 @@ final class AdmissionControl {
     static final double MAX_SHARE = 0.5;
     static final double HEADROOM = 1.15;
 
-    record Candidate(int id, double priority, double demand, boolean wasAdmitted) {}
+    private static final double REDUCED_CADENCE_RESERVE = 0.25;
+
+    record Candidate(int id, double priority, double demand, boolean wasAdmitted, boolean supportsReducedCadence) {}
 
     private AdmissionControl() {}
 
@@ -49,6 +51,22 @@ final class AdmissionControl {
             double allowance = entry.getValue() * HEADROOM;
             if (!capped.isEmpty() && capped.contains(entry.getKey())) allowance += leftover / capped.size();
             entry.setValue(allowance);
+        }
+        List<Candidate> deferred = sorted.stream()
+                .filter(candidate -> candidate.supportsReducedCadence() && !admitted.containsKey(candidate.id()))
+                .toList();
+        if (!deferred.isEmpty()) {
+            double preferred = admitted.values().stream().mapToDouble(Double::doubleValue).sum();
+            double share = Math.max(budget * REDUCED_CADENCE_RESERVE, budget - preferred) / deferred.size();
+            double reserved = 0;
+            for (Candidate candidate : deferred) {
+                reserved += Math.min(candidate.demand(), share);
+            }
+            double scale = Math.min(1.0, (budget - reserved) / preferred);
+            admitted.replaceAll((id, allowance) -> allowance * scale);
+            for (Candidate candidate : deferred) {
+                admitted.put(candidate.id(), Math.min(candidate.demand(), share));
+            }
         }
         return admitted;
     }

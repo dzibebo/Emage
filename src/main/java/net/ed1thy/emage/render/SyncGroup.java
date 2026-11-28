@@ -203,12 +203,9 @@ public class SyncGroup {
                         deltaBytes += flatFileStorage.frameDataLength(metadata.syncGroupID(), frame);
                     }
                 }
-                long firstFrameBytes = flatFileStorage.frameDataLength(metadata.syncGroupID(), 0);
-                boolean smallDeltas = anyMotion && firstFrameBytes > 0 && deltaBytes * 25 <= firstFrameBytes;
-                boolean nearlyStill = smallDeltas && changedAreaWithinLimit();
-                if (!anyMotion || nearlyStill) {
+                if (!anyMotion) {
                     this.animated = false;
-                    this.staticReason = !anyMotion ? "no frame differs" : "almost no pixels change";
+                    this.staticReason = "no frame differs";
                 } else {
                     this.preloadAll = deltaBytes * 4 <= PRELOAD_LIMIT_BYTES;
                 }
@@ -217,24 +214,6 @@ public class SyncGroup {
         } finally {
             animationInfoLoaded = true;
         }
-    }
-
-    private boolean changedAreaWithinLimit() throws java.io.IOException {
-        long maps = Math.max(1, (long) metadata.columns() * metadata.rows());
-        long limit = Math.max(16L, maps * AnimationCanvas.MAP_BYTES / 1000);
-        long area = 0;
-        for (int frame = 1; frame < metadata.totalFrames(); frame++) {
-            if (!flatFileStorage.hasFrameData(metadata.syncGroupID(), frame)) continue;
-            Map<Integer, MapFrameUpdate> bundled = flatFileStorage.loadBundledFrame(metadata.syncGroupID(), frame);
-            for (MapFrameUpdate update : bundled.values()) {
-                for (DeltaFrame part : update.parts()) {
-                    area += AnimationCanvas.packetArea(part.packetBuf());
-                }
-            }
-            freeAll(bundled);
-            if (area > limit) return false;
-        }
-        return true;
     }
 
     private void setViewDistance(double distance) {
@@ -352,8 +331,15 @@ public class SyncGroup {
 
     public double demandBytesPerSecond() {
         double perFrame = frameBytesEwma * sparseRatio;
-        if (frameBytesEwma <= 0) perFrame = nodes.size() * (double) AnimationCanvas.MAP_BYTES * 0.5 * sparseRatio;
+        if (frameBytesEwma <= 0) {
+            perFrame = (double) metadata.columns() * metadata.rows() * AnimationCanvas.MAP_BYTES * 0.5 * sparseRatio;
+        }
         return perFrame * 1000.0 / Math.max(20, metadata.delayMs());
+    }
+
+    AdmissionControl.Candidate admissionCandidate(UUID uuid) {
+        return new AdmissionControl.Candidate(groupId(), priorityFor(uuid), demandBytesPerSecond(), !isFrozenFor(uuid),
+                (long) metadata.columns() * metadata.rows() <= 25);
     }
 
     public int groupId() {

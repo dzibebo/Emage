@@ -414,18 +414,17 @@ class AnimationDistributionTest {
     }
 
     @Test
-    void aGifWhoseFramesBarelyDifferIsTreatedAsAStillPicture() throws Exception {
+    void evenOnePixelChangesKeepAGifAnimated() throws Exception {
         group.cleanup();
         group = buildNoisyGroup(5, 4, 10, 1);
 
-        assertTrue(!group.isAnimatedPicture(), "frames that differ by a pixel or two are a still picture");
+        assertTrue(group.isAnimatedPicture(), "one changed pixel is still motion");
 
         ClientSink sink = new ClientSink();
         group.setViewerStateForTesting(viewer, true, true);
         run(sink, 100);
 
-        assertEquals(4, sink.updates, "one picture per map and nothing else");
-        assertEquals(0, group.canvasFrameForTesting());
+        assertTrue(sink.updates > 4, "the viewer must receive changes after the first picture");
     }
 
     @Test

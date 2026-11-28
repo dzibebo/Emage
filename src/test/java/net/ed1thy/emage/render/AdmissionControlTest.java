@@ -13,7 +13,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class AdmissionControlTest {
 
     private static AdmissionControl.Candidate gif(int id, double priority, double demandMb, boolean was) {
-        return new AdmissionControl.Candidate(id, priority, demandMb * 1_048_576.0, was);
+        return new AdmissionControl.Candidate(id, priority, demandMb * 1_048_576.0, was, false);
     }
 
     @Test
@@ -49,6 +49,19 @@ class AdmissionControlTest {
 
         Set<Integer> second = AdmissionControl.select(List.of(gif(1, 0.9, 6, false), gif(2, 0.8, 6, true), gif(3, 0.85, 6, false)), 6 * 1_048_576.0).keySet();
         assertEquals(Set.of(1, 2), second, "the gif that is already animating keeps its place when priorities are close");
+    }
+
+    @Test
+    void overloadedSmallGifsKeepAPlaybackAllowanceWithinTheSameBudget() {
+        double budget = 8 * 1_048_576.0;
+        List<AdmissionControl.Candidate> candidates = java.util.stream.IntStream.range(0, 6)
+                .mapToObj(id -> new AdmissionControl.Candidate(id, id == 0 ? 1.0 : 0.5, budget, false, true))
+                .toList();
+        Map<Integer, Double> admitted = AdmissionControl.select(candidates, budget);
+        assertEquals(6, admitted.size());
+        assertTrue(admitted.get(0) > admitted.get(5));
+        assertTrue(admitted.get(5) > 0);
+        assertEquals(budget, admitted.values().stream().mapToDouble(Double::doubleValue).sum(), 1.0);
     }
 
     @Test

@@ -54,9 +54,9 @@ every player is sent exactly the map data they need, never faster than their con
   nearest frame of the picture) and look towards them; farther GIFs update less often. Far away they show a still frame at no cost.
 - A player's game rebuilds a whole map texture on every map update, so it can only digest a limited number of updates per
   second. When the visible GIFs together need more than the player's budget (`performance.max-bytes-per-second-per-player`,
-  16 MiB/s by default), Emage animates the GIF the player is looking at and the cheapest ones, and pauses the rest on their
-  current frame, instead of making all of them stutter and raising the ping (`performance.limit-animated-gifs`). `/emage debug`
-  shows how many GIFs animate for each player and which ones are paused.
+  16 MiB/s by default), Emage prioritizes the GIF the player is looking at and the cheapest ones. Other visible GIFs up to
+  5×5 share part of the same budget at a reduced frame rate (`performance.limit-animated-gifs`). `/emage debug` shows how
+  many GIFs per player have a reduced allowance.
 - A GIF in which no frame changes is treated as a still picture, exactly like a PNG/JPG.
 - Memory: pictures nobody has been near for a while are dropped from memory and loaded again when somebody comes back
   (`cache.idle-release-seconds`).
